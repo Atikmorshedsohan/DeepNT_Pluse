@@ -18,10 +18,10 @@ from .train import TrainConfig, evaluate, score, train_model
 
 # name -> (model overrides, causal)
 VARIANTS = {
-    'GraphSAGE': (dict(gnn_kind='sage', tomography=False, convex=False, uncertainty=False), False),
-    'GAT': (dict(gnn_kind='gat', tomography=False, convex=False, uncertainty=False), False),
-    'DeepNT (static)': (dict(), False),
-    'DeepNT (static, causal)': (dict(), True),
+    'GraphSAGE': (dict(gnn_kind='sage', tomography=False, convex=False, temporal=False, uncertainty=False), False),
+    'GAT': (dict(gnn_kind='gat', tomography=False, convex=False, temporal=False, uncertainty=False), False),
+    'DeepNT (static)': (dict(temporal=False), False),
+    'DeepNT (static, causal)': (dict(temporal=False), True),
     'DeepNT+ (full)': (dict(temporal=True), True),
 }
 ABLATIONS = {
@@ -74,10 +74,21 @@ def run_all(processed_dir, out_dir, seeds=(0, 1, 2), epochs=150, variants=None, 
     out_dir.mkdir(parents=True, exist_ok=True)
     graphs, norm = load_dataset(processed_dir, holdout_monitor, use_geo=use_geo)
     has_loss = bool(any((~torch.isnan(g.loss)).any() for g in graphs.values()))
-    log(f"{len(graphs)} graphs | packet-loss labels available: {has_loss}")
+    has_temporal = bool(norm.get('has_real_timestamps', False))
+    log(f"{len(graphs)} graphs | packet-loss labels available: {has_loss} | real timestamps available: {has_temporal}")
+
+    selected = list(variants) if variants is not None else (
+        [n for n, (ov, _) in VARIANTS.items() if has_temporal or not ov.get('temporal', False)]
+        + ([n for n, (ov, _) in ABLATIONS.items() if has_temporal or not ov.get('temporal', False)] if ablations else [])
+    )
+    if variants is not None and not has_temporal:
+        for n in selected:
+            ov = VARIANTS.get(n, ABLATIONS.get(n, ({}, False)))[0]
+            if ov.get('temporal', False):
+                log(f"[Notice] '{n}' has temporal=True, but dataset has_real_timestamps=False; temporal branch has no causal time ordering.")
 
     preds, hists = [], []
-    for name in (variants or list(VARIANTS)) + (list(ABLATIONS) if ablations else []):
+    for name in selected:
         table = VARIANTS if name in VARIANTS else ABLATIONS
         for seed in seeds:
             log(f"--- {name} | seed {seed}")
@@ -107,10 +118,12 @@ def run_all(processed_dir, out_dir, seeds=(0, 1, 2), epochs=150, variants=None, 
         curves.to_csv(out_dir / 'active_learning.csv', index=False)
 
     config = {'seeds': list(seeds), 'epochs': epochs, 'fast': fast, 'loss_type': loss_type, 'normalization': norm,
+              'has_real_timestamps': has_temporal,
               'variants': {n: {'model': ModelConfig(node_dim=len(NODE_FEATURES), has_loss=has_loss,
                                                     **VARIANTS.get(n, ABLATIONS.get(n))[0]).to_dict(),
-                               'causal': VARIANTS.get(n, ABLATIONS.get(n))[1]}
-                           for n in (variants or list(VARIANTS)) + (list(ABLATIONS) if ablations else [])},
+                               'causal': VARIANTS.get(n, ABLATIONS.get(n))[1],
+                               'temporal_effective': bool(VARIANTS.get(n, ABLATIONS.get(n))[0].get('temporal', False) and has_temporal)}
+                           for n in selected},
               'train': TrainConfig(epochs=epochs, loss_type=loss_type).to_dict(), 'graph_split': {g.gid: g.split for g in graphs.values()},
               'protocol': {'context': 'observed paths (fixed mask) at val/test; random masks per epoch in training',
                            'targets': 'hidden (observed=0) paths that are not RTT outliers',

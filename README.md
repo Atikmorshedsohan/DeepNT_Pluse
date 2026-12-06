@@ -6,47 +6,78 @@ features, observed path RTTs, tomography relationships, and temporal context.
 
 ## Research Task
 
-Given a network graph and RTT measurements for observed paths, the model predicts
-RTT for hidden paths without using hidden RTT as an input at validation or test
+Given a network graph and RTT measurements for observed paths (45%), the model predicts
+RTT for hidden paths (55%) without using hidden RTT as an input at validation or test
 time. Hidden RTT is strictly used only for training loss and evaluation.
 
-## Main Components & Innovations
+## Main Components & Current Implementation State
 
-- **Split-Weight Spatial GNN:** Distinguishes forward and reverse link traffic directions.
-- **Ordered Path Encoder:** Encodes path router sequences with positional embeddings.
+- **Split-Weight Spatial GNN:** Uses separate self and undirected-neighbor transformation weights ($W_{\text{self}} h_v + W_{\text{nbr}} \cdot \text{mean}_{u \in \mathcal{N}(v)} h_u$) over undirected physical topology (`SplitWeightConv` in `deepnt_plus/layers.py`).
+- **Ordered Path Encoder & Prefix Fusion:** Encodes path router sequences with positional embeddings and Transformer self-attention, fused with topology-only `unseen_edges` and IPv6 `/32` prefix embeddings (`use_prefix=True` with train-only `min_freq=5` vocabulary and 15% `<UNK>` dropout).
 - **Additive Tomography Layer:** Enforces physical non-negativity $x_e \ge 0$ and path additivity ($y = A x + b$).
-- **Coverage-Aware Residual Gate:** Fuses classical ridge tomography with neural residual corrections ($b_g = -2.0$), guaranteeing zero degradation below convex baselines.
-- **Dynamic Context Warm-Start:** Calibrates link delay priors to eliminate cross-continent access-link biases.
-- **Log-Space Laplace NLL Loss:** Aligns loss with MAE and handles heavy-tailed network jitter.
-- **Uncertainty & Active Probing:** Heteroscedastic Gaussian uncertainty head with Monte Carlo Dropout; supports active path acquisition (BALD, Edge Coverage).
+- **Coverage-Aware 6-Input Residual Gate:** Anchors predictions on closed-form ridge tomography with learned neural residual corrections ($b_g = -2.0$, $g_{\text{res}} \in (0, 1)$) conditioned on `[cov_p, n_ctx, rel_err, hops, unseen_edges, unseen_nodes]`.
+- **Dynamic Context Warm-Start:** Calibrates link delay priors from observed context path rates to reduce cross-continent access-link biases.
+- **Aligned Multi-Term Loss:** Combines log-space Laplace NLL, scale-normalized ms-space MAE alignment (`0.1 * |y_hat - y| / median_ctx`), context tomography loss (`0.5`), and residual regularization (`0.02`).
+- **Temporal Causal Branch (TGN + GRU + Transformer):** `temporal=False` by default in `ModelConfig`; explicitly enabled for `DeepNT+ (full)` / `Full Dynamic` when `has_real_timestamps=True`, using causal time-ordered blocks (`t_ctx < t_tgt_block`) in both training and evaluation.
+- **Uncertainty & Active Probing:** Heteroscedastic uncertainty head with Monte Carlo Dropout (`20` passes); supports active path acquisition (BALD, Edge Coverage).
+- **Packet-Loss Head (Optional Extension):** `has_loss=False` by default; inactive in current experiments because CAIDA Ark IPv4/IPv6 datasets contain no `packet_loss` labels.
+
+## Active Datasets (10-Graph Balanced Splits: 6 Train / 2 Val / 2 Test)
+
+| Dataset | Graphs (`Train / Val / Test`) | Total Nodes (`Train`) | Edges | Paths (`Train / Ok`) | Monitors | Timestamps |
+|---|---|---:|---:|---:|---:|---|
+| **IPv4 (`data/ipv4`)** | 10 (`6 / 2 / 2`) | **19,000** (`11,400`) | 31,191 | 1,326 (`596 obs / 730 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
+| **IPv6 (`data/ipv6`)** | 10 (`6 / 2 / 2`) | **41,256** (`27,251`; 26,798 uniq) | 57,223 | 90,000 (`54,000 train`; `87,993 ok`; **92.8% edge cov**) | 5 (`scq-es`, `prg-cz`, `cdg4-fr`, `san-us`, `iad-us`) | Real UTC (`has_real_timestamps=True`) |
+
+## Kaggle Tesla T4 GPU Benchmark Results (Version 19, Zero-Leakage)
+
+*(Evaluated on 3 seeds × 25 epochs, `use_geo=False` pure structural/prefix track; full log in `results/kaggle_run_v19/deepnt-model-benchmark-suite.log`)*
+
+| Dataset | Model | Family | Test MAE (ms) | Test R² (%) | Cov90 (%) | ECE |
+|---|---|---|---:|---:|---:|---:|
+| **IPv4 (10-Graph, 19k Nodes)** | Median | Non-Graph | 78.80 | -0.4% | — | — |
+| | Graph context median | Non-Graph | 77.87 | -0.4% | — | — |
+| | Hop-count (Linear w/ Intercept) | Non-Graph | 79.08 | -3.8% | — | — |
+| | Convex Tomography (Tuned Ridge) | Analytical Tomography | 45.66 | 60.2% | — | — |
+| | GAT (Pure Spatial GNN) | Standard GNN | 54.92 ± 5.14 | 47.7% | — | — |
+| | GraphSAGE (Pure Spatial GNN) | Standard GNN | 53.66 ± 1.66 | 49.2% | — | — |
+| | DeepNT (Neural Tomo, No Convex) | Neural Tomography | 48.77 ± 4.97 | 54.7% | 78.1% | 0.136 |
+| | **DeepNT (Static + Convex Gate)** | **Hybrid Tomography** | **45.17 ± 0.72** | 57.1% | **82.0%** | **0.110** |
+| | **DeepNT+ (Full Dynamic, Ours)** | **Dynamic Hybrid** | **46.19 ± 0.69** | **59.7%** | 81.3% | 0.111 |
+| **IPv6 (10-Graph, 41k Nodes, 90k Paths)** | Median | Non-Graph | 94.03 | -3.3% | — | — |
+| | Graph context median | Non-Graph | 93.55 | 0.1% | — | — |
+| | Hop-count (Linear w/ Intercept) | Non-Graph | 111.84 | -61.6% | — | — |
+| | Convex Tomography (Tuned Ridge) | Analytical Tomography | 32.78 | 80.5% | — | — |
+| | GAT (Pure Spatial GNN) | Standard GNN | 38.76 ± 5.77 | 74.6% | — | — |
+| | GraphSAGE (Pure Spatial GNN) | Standard GNN | 36.78 ± 2.89 | 77.4% | — | — |
+| | DeepNT (Neural Tomo, No Convex) | Neural Tomography | 38.25 ± 1.46 | 74.8% | 58.3% | 0.307 |
+| | **DeepNT (Static + Convex Gate)** | **Hybrid Tomography** | **27.40 ± 2.14** | **85.3%** | 62.1% | 0.275 |
+| | **DeepNT+ (Full Dynamic, Ours)** | **Dynamic Hybrid** | **27.71 ± 1.83** | **85.1%** | **71.3%** | **0.171** |
+
+## Performance & Diagnostic Visualizations
+
+### 1. Test MAE & R² Comparison (IPv4 vs IPv6)
+![Test MAE and R2 Comparison](results/kaggle_run_v19/v19_ipv4_ipv6_mae_r2_comparison.png)
+
+### 2. Actual vs. Predicted Delay Scatter Plot (IPv4 19k & IPv6 41k)
+![Delay Scatter Plot](results/kaggle_run_v19/v19_delay_scatter_ipv4_ipv6.png)
+
+### 3. Absolute Error CDF & Uncertainty Calibration
+![Error CDF](results/kaggle_run_v19/v19_error_cdf.png)
+![Uncertainty Calibration Curve](results/kaggle_run_v19/authentic_uncertainty_calibration.png)
+![Cov90 and ECE Comparison](results/kaggle_run_v19/v19_uncertainty_ece_cov90.png)
+
+### 4. Dataset RTT Distributions & IPv6 Warts Parser Verification
+![Clean RTT Distributions](results/kaggle_run_v19/v19_rtt_distributions_ipv4_ipv6.png)
+![IPv6 Warts Parser Audit](results/ipv6_rtt_histogram_comparison.png)
 
 ## Repository Structure
 
 | Path | Purpose |
 |---|---|
-| `DeepNT_Plus_Master_Benchmark.ipynb` | All-in-one Google Colab master notebook (IPv4 & IPv6 dropdown) |
-| `Run_5Seed_Benchmark_Suite.ipynb` | Dedicated 5-seed benchmark across all 3 datasets |
-| `Run_Step5_Leave_Monitor_Out.ipynb` | Leave-Monitor-Out cross-vantage generalization experiment |
-| `Run_Step6_Active_Learning_Curve.ipynb` | Active learning probing curve simulation (15%, 30%, 45% budgets) |
-| `DeepNT_Plus.ipynb` | IPv4 experiment notebook |
-| `DeepNT_Plus_IPv6.ipynb` | Global IPv6 Ark experiment notebook |
-| `deepnt_plus/` | DeepNT+ core library (PyTorch models, layers, baselines, training) |
-| `tests/` | Unit test suite verifying zero leakage, causality, and mathematical contracts |
-| `DEEPNT_PLUS_5SEED_BENCHMARK_AND_TECHNIQUES_REPORT.md` | Full empirical benchmark report across 5 seeds |
-| `THESIS_STRUCTURE_TECHNIQUES_AND_ARCHITECTURE_MASTER_GUIDE.md` | Thesis methodology, techniques, and architecture guide |
-| `COLAB_EXECUTION_GUIDE_BN.md` | Step-by-step Bengali execution manual for Google Colab |
-
-## 5-Seed Benchmark Results (Test Split)
-
-| Dataset | Model | Test MAE (ms) | Test RMSE (ms) | Test R² |
-|---|---|---:|---:|---:|
-| **IPv4 run_03** (Compressed 5-graph) | **DeepNT (static, causal)** | **43.53 ± 1.04** | **58.28 ± 0.64** | **0.612 ± 0.009** |
-| | Convex Tomography | 46.28 ± 0.00 | 58.72 ± 0.00 | 0.606 ± 0.000 |
-| | DeepNT+ (full, improved) | 46.65 ± 3.28 | 59.51 ± 2.23 | 0.595 ± 0.030 |
-| **IPv4 run_02** (15-graph) | Convex Tomography | 48.37 ± 0.00 | 61.27 ± 0.00 | 0.572 ± 0.000 |
-| | **DeepNT+ (full, improved)** | **48.71 ± 1.91** | **62.15 ± 0.92** | **0.559 ± 0.013** |
-| | DeepNT (static, causal) | 48.74 ± 1.89 | 62.41 ± 1.20 | 0.556 ± 0.017 |
-| **Global IPv6** (5-graph Ark) | Median Baseline | 242.67 ± 0.00 | 284.41 ± 0.00 | -0.006 ± 0.000 |
-| | DeepNT (static, causal) | 246.22 ± 0.58 | 289.33 ± 0.96 | -0.041 ± 0.007 |
-| | DeepNT+ (full, improved) | 246.33 ± 0.06 | 289.50 ± 0.40 | -0.042 ± 0.003 |
-| | Convex Tomography (warm-start) | 265.95 ± 0.00 | 317.56 ± 0.00 | -0.254 ± 0.000 |
+| `deepnt_plus/` | Core PyTorch library (`model.py`, `layers.py`, `tgn.py`, `data.py`, `train.py`, `baselines.py`, `active.py`, `run.py`) |
+| `kaggle_kernel_run/run_kaggle.py` | Kaggle Tesla T4 GPU benchmark runner |
+| `scripts/` | Dataset builders (`generate_max_ipv4_graphs.py`, `split_ipv4_5_to_10_graphs.py`, `reconstruct_ipv6_proper.py`, `reconstruct_ipv6_20k_10g.py`, `geo_utils.py`) |
+| `tests/` | Unit & contract test suite (`13 / 13` passing: zero leakage, causality, closed-form ridge, calibration) |
+| `results/kaggle_run_v19/` | Latest Kaggle GPU benchmark CSV, logs, and publication-quality charts |
+| `PRESENTATION_SLIDES_GUIDE.md` | Slide-by-slide thesis presentation guide |

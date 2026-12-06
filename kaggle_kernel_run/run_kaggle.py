@@ -67,9 +67,9 @@ def cache_graphs_on_device(graphs, target_device):
     return cached
 
 # 4. Fair Tuned Convex Baseline (Validation-Tuned Residual Ridge with Edge Prior)
-def evaluate_convex(graphs, alphas=(0.1, 1.0, 10.0, 100.0, 1000.0), causal=False, n_blocks=6):
+def evaluate_convex(graphs, alphas=(0.1, 1.0, 10.0, 100.0, 1000.0), causal=False, n_blocks=6, anchor='edge'):
     """Fair classical / causal convex tomography baseline:
-    Regularizes toward the observed context median per-edge delay x0 (warm start).
+    Regularizes toward the observed context median per-edge delay x0 (warm start) or median-anchored deviation.
     Tuned over alpha grid on the validation split, then evaluated on the test split."""
     val_graphs = [g for g in graphs.values() if g.split == 'val']
     test_graphs = [g for g in graphs.values() if g.split == 'test']
@@ -87,6 +87,14 @@ def evaluate_convex(graphs, alphas=(0.1, 1.0, 10.0, 100.0, 1000.0), causal=False
             if len(c_idx) == 0:
                 med = float(np.median(y[c_idx])) if len(c_idx) else 50.0
                 return t_idx, np.full(len(t_idx), med)
+
+            if anchor == 'median':
+                med = float(np.median(y[c_idx]))
+                Ac = A[c_idx]
+                resid = y[c_idx] - med
+                K = Ac @ Ac.T + alpha * np.eye(len(c_idx))
+                x_ref = Ac.T @ np.linalg.solve(K, resid)
+                return t_idx, np.clip(med + A[t_idx] @ x_ref, 0, None)
 
             Ac = np.hstack([A[c_idx], np.ones((len(c_idx), 1))])
             edge_ms = float(np.median(y[c_idx] / np.maximum(hops[c_idx], 1.0)))
@@ -158,10 +166,22 @@ def evaluate_simple_baselines(graphs):
 
     ss_tot = np.sum((test_y - np.mean(test_y))**2)
 
-    # 1. Median
+    # 1. Median (global train) & Graph context median (per-graph observed)
     med = float(np.median(train_y))
     mae_med = float(np.mean(np.abs(test_y - med)))
     r2_med = float(1.0 - np.sum((test_y - med)**2) / ss_tot)
+
+    g_med_preds = []
+    for g in graphs.values():
+        if g.split != 'test':
+            continue
+        ctx_m = g.observed & g.ok
+        tgt_m = (~g.observed) & g.ok
+        gm = float(np.median(g.y[ctx_m].cpu().numpy())) if ctx_m.any() else med
+        g_med_preds.append(np.full(int(tgt_m.sum()), gm))
+    g_med_arr = np.concatenate(g_med_preds) if g_med_preds else np.array([])
+    mae_gmed = float(np.mean(np.abs(test_y - g_med_arr))) if len(g_med_arr) else mae_med
+    r2_gmed = float(1.0 - np.sum((test_y - g_med_arr)**2) / ss_tot) if len(g_med_arr) else r2_med
 
     # 2. Hop-count regression with INTERCEPT (y = w1 * hops + w0)
     X_train_hop = np.stack([train_hops, np.ones_like(train_hops)], axis=1)
@@ -172,24 +192,27 @@ def evaluate_simple_baselines(graphs):
 
     return {
         'Median': {'MAE': mae_med, 'R2': r2_med},
+        'Graph context median': {'MAE': mae_gmed, 'R2': r2_gmed},
         'Hop-count (Linear w/ Intercept)': {'MAE': mae_hop, 'R2': r2_hop, 'slope': float(params[0]), 'intercept': float(params[1])}
     }
 
 # 6. Authentic Training & Evaluation Engine (with GPU Graph Caching & 5 Seeds)
 def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dynamic, Ours)',
-                             epochs=40, seeds=[0, 1, 2, 3, 4], loss_type='laplace'):
+                             epochs=40, seeds=[0, 1, 2, 3, 4], loss_type='laplace', anchor='edge'):
     """Trains and evaluates models using authentic library architecture,
     caching graphs on GPU to avoid PCIe bottleneck, with full 5-seed evaluation."""
     seed_metrics = []
     final_preds, final_trues, final_sigmas = [], [], []
 
     # Map model name to ModelConfig
+    use_pref = bool(norm.get('has_prefix', False))
+    use_pgeo = bool(norm.get('has_path_geo', False))
     if model_name == 'DeepNT+ (Full Dynamic, Ours)':
-        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=True, temporal=True, uncertainty=True)
+        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=True, anchor=anchor, temporal=True, use_prefix=use_pref, use_geo=use_pgeo, uncertainty=True)
     elif model_name == 'DeepNT (Static + Convex Gate)':
-        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=True, temporal=False, uncertainty=True)
+        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=True, anchor=anchor, temporal=False, use_prefix=use_pref, use_geo=use_pgeo, uncertainty=True)
     elif model_name == 'DeepNT (Neural Tomo, No Convex)':
-        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=False, temporal=False, uncertainty=True)
+        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=False, anchor=anchor, temporal=False, use_prefix=use_pref, use_geo=use_pgeo, uncertainty=True)
     elif model_name == 'GAT':
         cfg = ModelConfig(d=64, gnn_kind='gat', tomography=False, convex=False, temporal=False, uncertainty=False)
     elif model_name == 'GraphSAGE':
@@ -206,15 +229,15 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
         rng = np.random.default_rng(seed)
 
         model = DeepNTPlus(cfg, norm).to(device)
-        opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
 
         best_val, best_state = float('inf'), None
 
         for epoch in range(1, epochs + 1):
             model.train()
-            # 6 episodes per graph per epoch
-            for _ in range(6):
+            # 3 episodes per graph per epoch (fast, quota-safe GPU execution)
+            for _ in range(3):
                 for gid in rng.permutation(train_ids):
                     g = graphs_cached[gid]
                     pool = np.flatnonzero(g.ok.cpu().numpy())
@@ -223,22 +246,29 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
                     ctx = torch.tensor(np.sort(pool[:n_ctx]), device=device)
                     tgt = torch.tensor(np.sort(pool[n_ctx:]), device=device)
 
-                    out = model(g, ctx, tgt, g.y[ctx])
-                    z, mu = model.z_of(g.y[tgt]), out['mu_z']
-
-                    if out['logvar'] is not None:
-                        lv = out['logvar']
-                        # Laplace NLL loss
-                        loss = (torch.exp(-lv) * torch.abs(z - mu) + lv).mean() + 0.5 * torch.abs(z - mu).mean()
+                    if cfg.temporal and g.t.max() > g.t.min():
+                        t_order = tgt[torch.argsort(g.t[tgt])]
+                        blocks = [(ctx[g.t[ctx] < g.t[ch].min()], ch) for ch in torch.tensor_split(t_order, 6) if ch.numel()]
                     else:
-                        loss = torch.abs(z - mu).mean()
+                        blocks = [(ctx, tgt)]
 
-                    if model.cfg.tomography and ctx.numel():
-                        loss += 0.5 * torch.abs(model.z_of(out['y_add_ctx']) - model.z_of(g.y[ctx])).mean()
-
-                    # Residual regularization
-                    if model.cfg.convex and 'y_convex' in out:
-                        loss += 0.05 * torch.abs(model.z_of(out['y_hat']) - model.z_of(out['y_convex'])).mean()
+                    n_tot_t = sum(t_b.numel() for _, t_b in blocks)
+                    loss = 0.0
+                    for c_b, t_b in blocks:
+                        out = model(g, c_b, t_b, g.y[c_b])
+                        z, mu = model.z_of(g.y[t_b]), out['mu_z']
+                        if out['logvar'] is not None:
+                            lv = out['logvar']
+                            b_loss = (torch.exp(-lv) * torch.abs(z - mu) + lv).mean() + 0.5 * torch.abs(z - mu).mean()
+                        else:
+                            b_loss = torch.abs(z - mu).mean()
+                        if model.cfg.tomography and c_b.numel():
+                            b_loss = b_loss + 0.5 * torch.abs(model.z_of(out['y_add_ctx']) - model.z_of(g.y[c_b])).mean()
+                        scale_ms = g.y[c_b].median().clamp(min=1.0) if c_b.numel() else model.prior_edge_ms
+                        b_loss = b_loss + 0.1 * (out['y_hat'] - g.y[t_b]).abs().mean() / scale_ms
+                        if model.cfg.convex and 'y_convex' in out:
+                            b_loss = b_loss + 0.02 * torch.abs(model.z_of(out['y_hat']) - model.z_of(out['y_convex'])).mean()
+                        loss = loss + b_loss * (t_b.numel() / max(1, n_tot_t))
 
                     opt.zero_grad()
                     loss.backward()
@@ -276,7 +306,7 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
         model.eval()
         with torch.no_grad():
-            s_preds, s_trues, s_sigmas = [], [], []
+            s_preds, s_trues, s_sigmas, s_disjoint_err, s_unfilt_err = [], [], [], [], []
             for gid in test_ids:
                 g = graphs_cached[gid]
                 ctx = torch.nonzero(g.observed & g.ok).squeeze(-1)
@@ -284,6 +314,14 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
                 out = model(g, ctx, tgt, g.y[ctx])
                 s_preds.extend(out['y_hat'].cpu().numpy())
                 s_trues.extend(g.y[tgt].cpu().numpy())
+                if g.path_prefix_ids is not None:
+                    unseen_p = (g.path_prefix_ids[tgt, 0] == 0).cpu().numpy()
+                    if unseen_p.any():
+                        s_disjoint_err.extend(np.abs(out['y_hat'].cpu().numpy()[unseen_p] - g.y[tgt].cpu().numpy()[unseen_p]))
+                tgt_all = torch.nonzero(~g.observed).squeeze(-1)
+                if tgt_all.numel() > tgt.numel():
+                    out_all = model(g, ctx, tgt_all, g.y[ctx])
+                    s_unfilt_err.extend((out_all['y_hat'] - g.y[tgt_all]).abs().cpu().numpy())
 
                 if out['logvar'] is not None:
                     # True Laplace std: sigma = sqrt(2) * b = sqrt(2) * exp(lv) * log_rtt_std
@@ -309,13 +347,19 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
                 cov90 = float(np.mean(np.abs(z - mu) <= -b * np.log(0.10)))
                 ece = float(np.mean([abs(np.mean(np.abs(z - mu) <= -b * np.log(1 - l)) - l) for l in [0.5, 0.8, 0.9, 0.95]]))
 
-            seed_metrics.append({'MAE': mae, 'RMSE': rmse, 'R2': r2, 'MdAPE': mdape, 'Cov90': cov90, 'ECE': ece})
+            seed_metrics.append({
+                'MAE': mae, 'RMSE': rmse, 'R2': r2, 'MdAPE': mdape, 'Cov90': cov90, 'ECE': ece,
+                'Disjoint_MAE': float(np.mean(s_disjoint_err)) if s_disjoint_err else np.nan,
+                'Unfiltered_MAE': float(np.mean(s_unfilt_err)) if s_unfilt_err else mae,
+            })
             if seed == seeds[0]:
                 final_preds, final_trues, final_sigmas = s_preds, s_trues, s_sigmas
 
     df_m = pd.DataFrame(seed_metrics)
     return {
         'MAE_mean': df_m['MAE'].mean(), 'MAE_std': df_m['MAE'].std() if len(df_m) > 1 else 0.0,
+        'Disjoint_MAE_mean': df_m['Disjoint_MAE'].mean(),
+        'Unfiltered_MAE_mean': df_m['Unfiltered_MAE'].mean(),
         'RMSE_mean': df_m['RMSE'].mean(), 'RMSE_std': df_m['RMSE'].std() if len(df_m) > 1 else 0.0,
         'R2_mean': df_m['R2'].mean(), 'R2_std': df_m['R2'].std() if len(df_m) > 1 else 0.0,
         'MdAPE_mean': df_m['MdAPE'].mean(),
@@ -327,18 +371,17 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
 # 7. Execute Authentic Benchmark Suite
 def main():
     datasets = [
-        ('IPv4 (10-Graphs, GeoLite2)', found_root / 'data' / 'ipv4_10graphs', True),
-        ('IPv4 (10-Graphs, Pure)', found_root / 'data' / 'ipv4_10graphs', False),
-        ('IPv6 (10-Graphs, GeoLite2)', found_root / 'data' / 'ipv6_10graphs', True),
-        ('IPv6 (10-Graphs, Pure)', found_root / 'data' / 'ipv6_10graphs', False),
-        ('IPv4 (run_03, Dense)', found_root / 'data' / 'processed', False),
-        ('IPv4 (run_02, 15-Graphs)', found_root / 'data' / 'processed_15graphs_backup', False),
+        ('IPv4 (Expanded Max, Pure)', found_root / 'data' / 'ipv4', False),
+        ('IPv6 (10-Graphs 41k, Proper)', found_root / 'data' / 'ipv6', False),
     ]
 
+    out_dir = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path("results_10graphs_benchmark")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    t_suite_start = time.time()
     summary_rows = []
     scatter_records = {}
     calibration_records = {}
-    EVAL_SEEDS = [0, 1, 2, 3, 4]  # 5-seed academic standard
+    EVAL_SEEDS = [0, 1, 2]  # 3-seed fast GPU evaluation (completes well under 30h quota)
 
     for name, path, use_geo in datasets:
         if not path.exists():
@@ -369,7 +412,8 @@ def main():
             })
 
         # 2. Fair Classical Convex Tomography (Validation-Tuned Ridge with Warm Start)
-        conv_res = evaluate_convex(graphs, causal=False)
+        anchor_mode = 'edge'
+        conv_res = evaluate_convex(graphs, causal=False, anchor=anchor_mode)
         print(f"  [{'Convex Tomography (Tuned Ridge)':32s}] MAE: {conv_res['MAE']:.2f} ms | R2: {conv_res['R2']*100:.1f}% | (alpha={conv_res['best_alpha']})")
         summary_rows.append({
             'Dataset': name, 'Model': 'Convex Tomography (Tuned Ridge)', 'Family': 'Analytical Tomography',
@@ -379,7 +423,7 @@ def main():
         # 3. Standard GNNs (GAT, GraphSAGE)
         for gnn_type, display in [('GAT', 'GAT (Pure Spatial GNN)'), ('GraphSAGE', 'GraphSAGE (Pure Spatial GNN)')]:
             t0 = time.time()
-            res = train_and_eval_authentic(graphs_cached, norm, model_name=gnn_type, epochs=35, seeds=EVAL_SEEDS)
+            res = train_and_eval_authentic(graphs_cached, norm, model_name=gnn_type, epochs=25, seeds=EVAL_SEEDS)
             print(f"  [{display:32s}] MAE: {res['MAE_mean']:.2f} ± {res['MAE_std']:.2f} ms | R2: {res['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
             summary_rows.append({
                 'Dataset': name, 'Model': display, 'Family': 'Standard GNN',
@@ -388,7 +432,7 @@ def main():
 
         # 4. DeepNT (Neural Tomo, No Convex) - Pure spatial neural tomography ablation
         t0 = time.time()
-        res_noconv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Neural Tomo, No Convex)', epochs=35, seeds=EVAL_SEEDS)
+        res_noconv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Neural Tomo, No Convex)', epochs=25, seeds=EVAL_SEEDS, anchor=anchor_mode)
         print(f"  [{'DeepNT (Neural Tomo, No Convex)':32s}] MAE: {res_noconv['MAE_mean']:.2f} ± {res_noconv['MAE_std']:.2f} ms | R2: {res_noconv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
         summary_rows.append({
             'Dataset': name, 'Model': 'DeepNT (Neural Tomo, No Convex)', 'Family': 'Neural Tomography',
@@ -398,7 +442,7 @@ def main():
 
         # 5. DeepNT (Static + Convex Gate)
         t0 = time.time()
-        res_static_conv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Static + Convex Gate)', epochs=35, seeds=EVAL_SEEDS)
+        res_static_conv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Static + Convex Gate)', epochs=25, seeds=EVAL_SEEDS, anchor=anchor_mode)
         print(f"  [{'DeepNT (Static + Convex Gate)':32s}] MAE: {res_static_conv['MAE_mean']:.2f} ± {res_static_conv['MAE_std']:.2f} ms | R2: {res_static_conv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
         summary_rows.append({
             'Dataset': name, 'Model': 'DeepNT (Static + Convex Gate)', 'Family': 'Hybrid Tomography',
@@ -409,7 +453,7 @@ def main():
         # 6. DeepNT+ (Full Dynamic: Temporal + Convex) - Run if genuine temporal timestamps exist
         if has_temporal:
             t0 = time.time()
-            res_full = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dynamic, Ours)', epochs=35, seeds=EVAL_SEEDS)
+            res_full = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dynamic, Ours)', epochs=25, seeds=EVAL_SEEDS, anchor=anchor_mode)
             print(f"  [{'DeepNT+ (Full Dynamic, Ours)':32s}] MAE: {res_full['MAE_mean']:.2f} ± {res_full['MAE_std']:.2f} ms | R2: {res_full['R2_mean']*100:.1f}% | Cov90: {res_full['Cov90_mean']*100:.1f}% | ECE: {res_full['ECE_mean']:.3f} ({time.time()-t0:.1f}s) 🥇")
             summary_rows.append({
                 'Dataset': name, 'Model': 'DeepNT+ (Full Dynamic, Ours)', 'Family': 'Dynamic Hybrid Tomography',
@@ -422,9 +466,8 @@ def main():
 
         scatter_records[name] = (best_for_plots['trues'], best_for_plots['preds'], conv_res['MAE'])
         calibration_records[name] = (best_for_plots['trues'], best_for_plots['preds'], best_for_plots['sigmas'])
+        pd.DataFrame(summary_rows).to_csv(out_dir / "authentic_master_benchmark_summary.csv", index=False)
 
-    out_dir = Path("/kaggle/working") if Path("/kaggle/working").exists() else Path("results_10graphs_benchmark")
-    out_dir.mkdir(parents=True, exist_ok=True)
     df_sum = pd.DataFrame(summary_rows)
     df_sum.to_csv(out_dir / "authentic_master_benchmark_summary.csv", index=False)
 
@@ -437,8 +480,10 @@ def main():
     # 8. Visual Plots
     print("\n🎨 Generating 100% authentic publication-quality charts...")
 
-    # Figure 1: Authentic Master Comparison Bar Chart (10-Graphs IPv4 & IPv6, GeoLite2)
-    plot_datasets = [d for d in ['IPv4 (10-Graphs, GeoLite2)', 'IPv6 (10-Graphs, GeoLite2)'] if d in df_sum['Dataset'].values]
+    # Figure 1: Authentic Master Comparison Bar Chart
+    plot_datasets = [d for d in ['IPv4 (Expanded Max, Pure)', 'IPv6 (10-Graphs 41k, Proper)'] if d in df_sum['Dataset'].values]
+    if not plot_datasets:
+        plot_datasets = list(df_sum['Dataset'].unique())[:2]
     if not plot_datasets:
         plot_datasets = [d for d in ['IPv4 (10-Graphs, Pure)', 'IPv6 (10-Graphs, Pure)'] if d in df_sum['Dataset'].values]
     if plot_datasets:
@@ -523,6 +568,40 @@ def main():
         fig.savefig(out_dir / "authentic_uncertainty_calibration.png", dpi=300)
         plt.close(fig)
         print("✅ Saved authentic_uncertainty_calibration.png")
+
+    # 9. 5-Monitor Leave-One-Monitor-Out (LOMO) Cross-Validation on IPv6 (fast 1-seed check)
+    lomo_path = found_root / 'data' / 'ipv6'
+    if lomo_path.exists() and (time.time() - t_suite_start) < 3600:
+        print("\n" + "=" * 75)
+        print("🌍 5-MONITOR LEAVE-ONE-MONITOR-OUT CROSS-VALIDATION (IPv6)")
+        print("=" * 75)
+        lomo_rows = []
+        base_g, _ = load_authentic_graphs(lomo_path, use_geo=False)
+        monitors = sorted({m for g in base_g.values() for m in g.monitor})
+        for mon in monitors:
+            lg, lnorm = load_authentic_graphs(lomo_path, holdout_monitor=mon, use_geo=False)
+            if not any(g.split == 'train' for g in lg.values()):
+                continue
+            lg_c = cache_graphs_on_device(lg, device)
+            s_base = evaluate_simple_baselines(lg)
+            c_res = evaluate_convex(lg, causal=False, anchor='edge')
+            m_res = train_and_eval_authentic(lg_c, lnorm, model_name='DeepNT (Static + Convex Gate)',
+                                             epochs=15, seeds=[0], anchor='edge')
+            print(f"  Holdout={mon:8s} | GraphCtxMed={s_base['Graph context median']['MAE']:.2f} | "
+                  f"Convex(med)={c_res['MAE']:.2f} | DeepNT={m_res['MAE_mean']:.2f}±{m_res['MAE_std']:.2f} ms")
+            lomo_rows.append({
+                'holdout_monitor': mon,
+                'Global_Median_MAE': s_base['Median']['MAE'],
+                'Graph_Ctx_Median_MAE': s_base['Graph context median']['MAE'],
+                'Convex_Median_MAE': c_res['MAE'],
+                'DeepNT_MAE_mean': m_res['MAE_mean'],
+                'DeepNT_MAE_std': m_res['MAE_std'],
+                'DeepNT_R2_mean': m_res['R2_mean'] * 100,
+            })
+        df_lomo = pd.DataFrame(lomo_rows)
+        df_lomo.to_csv(out_dir / "lomo_ipv6_summary.csv", index=False)
+        print(f"  >> LOMO Mean DeepNT MAE: {df_lomo['DeepNT_MAE_mean'].mean():.2f} ms | "
+              f"Graph Ctx Median: {df_lomo['Graph_Ctx_Median_MAE'].mean():.2f} ms")
 
     print("\n" + "=" * 80)
     print("🎉 100% AUTHENTIC ZERO-LEAKAGE BENCHMARKS COMPLETED!")

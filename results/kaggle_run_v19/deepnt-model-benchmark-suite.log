@@ -1,0 +1,76 @@
+[{"stream_name":"stdout","time":14.59511308,"data":"================================================================================\n"}
+,{"stream_name":"stdout","time":14.595154724,"data":"🛡️ KAGGLE GPU AUTHENTIC BENCHMARK SUITE: 100% LEAKAGE-FREE EVALUATION\n"}
+,{"stream_name":"stdout","time":14.595159291,"data":"   (Zero Geographical Distance, Pure Topological \u0026 Traffic Features Only)\n"}
+,{"stream_name":"stdout","time":14.595162273,"data":"================================================================================\n"}
+,{"stream_name":"stdout","time":14.595164706,"data":"PyTorch Version : 2.11.0+cu130\n"}
+,{"stream_name":"stdout","time":14.853992104,"data":"CUDA Available  : True\n"}
+,{"stream_name":"stdout","time":14.894438847,"data":"GPU Accelerator : Tesla T4\n"}
+,{"stream_name":"stdout","time":14.894465800999999,"data":"Total GPU VRAM  : 14.56 GB\n"}
+,{"stream_name":"stdout","time":14.894471462,"data":"================================================================================\n"}
+,{"stream_name":"stdout","time":15.208718569,"data":"✅ Authentic Suite Root: /kaggle/input/datasets/atikmorshedsohan/deepnt-plus-network-tomography-suite\n"}
+,{"stream_name":"stdout","time":15.674970055,"data":"\n"}
+,{"stream_name":"stdout","time":15.675000951,"data":"===========================================================================\n"}
+,{"stream_name":"stdout","time":15.675006247,"data":"🌟 EVALUATING DATASET: IPv4 (Expanded Max, Pure) | Pure Structural Zero-Geo Track (use_geo=False)\n"}
+,{"stream_name":"stdout","time":15.675011321,"data":"===========================================================================\n"}
+,{"stream_name":"stdout","time":17.071154259,"data":"   edge_dim=1 | has_real_timestamps=True\n"}
+,{"stream_name":"stdout","time":17.331806883,"data":"  [Median                          ] MAE: 78.80 ms | R2: -0.4%\n"}
+,{"stream_name":"stdout","time":17.331861215,"data":"  [Graph context median            ] MAE: 77.87 ms | R2: -0.4%\n"}
+,{"stream_name":"stdout","time":17.331866992,"data":"  [Hop-count (Linear w/ Intercept) ] MAE: 79.08 ms | R2: -3.8%\n"}
+,{"stream_name":"stdout","time":17.399947931,"data":"  [Convex Tomography (Tuned Ridge) ] MAE: 45.66 ms | R2: 60.2% | (alpha=1.0)\n"}
+,{"stream_name":"stdout","time":45.348862023,"data":"  [GAT (Pure Spatial GNN)          ] MAE: 54.92 ± 5.14 ms | R2: 47.7% (27.9s)\n"}
+,{"stream_name":"stdout","time":59.75251443,"data":"  [GraphSAGE (Pure Spatial GNN)    ] MAE: 53.66 ± 1.66 ms | R2: 49.2% (14.4s)\n"}
+,{"stream_name":"stdout","time":78.043233284,"data":"  [DeepNT (Neural Tomo, No Convex) ] MAE: 48.77 ± 4.97 ms | R2: 54.7% (18.3s)\n"}
+,{"stream_name":"stdout","time":101.396345305,"data":"  [DeepNT (Static + Convex Gate)   ] MAE: 45.17 ± 0.72 ms | R2: 57.1% (23.4s)\n"}
+,{"stream_name":"stdout","time":563.327836174,"data":"  [DeepNT+ (Full Dynamic, Ours)    ] MAE: 46.19 ± 0.69 ms | R2: 59.7% | Cov90: 81.3% | ECE: 0.111 (461.9s) 🥇\n"}
+,{"stream_name":"stdout","time":563.338894807,"data":"\n"}
+,{"stream_name":"stdout","time":563.338919239,"data":"===========================================================================\n"}
+,{"stream_name":"stdout","time":563.338923738,"data":"🌟 EVALUATING DATASET: IPv6 (10-Graphs 41k, Proper) | Pure Structural Zero-Geo Track (use_geo=False)\n"}
+,{"stream_name":"stdout","time":563.338927304,"data":"===========================================================================\n"}
+,{"stream_name":"stdout","time":571.298685688,"data":"   edge_dim=3 | has_real_timestamps=True\n"}
+,{"stream_name":"stdout","time":572.079441924,"data":"  [Median                          ] MAE: 94.03 ms | R2: -3.3%\n"}
+,{"stream_name":"stdout","time":572.079485205,"data":"  [Graph context median            ] MAE: 93.55 ms | R2: 0.1%\n"}
+,{"stream_name":"stdout","time":572.07951151,"data":"  [Hop-count (Linear w/ Intercept) ] MAE: 111.84 ms | R2: -61.6%\n"}
+,{"stream_name":"stdout","time":591.631808747,"data":"  [Convex Tomography (Tuned Ridge) ] MAE: 32.78 ms | R2: 80.5% | (alpha=10.0)\n"}
+,{"stream_name":"stdout","time":835.895796335,"data":"  [GAT (Pure Spatial GNN)          ] MAE: 38.76 ± 5.77 ms | R2: 74.6% (244.3s)\n"}
+,{"stream_name":"stdout","time":1075.805567741,"data":"  [GraphSAGE (Pure Spatial GNN)    ] MAE: 36.78 ± 2.89 ms | R2: 77.4% (239.9s)\n"}
+,{"stream_name":"stdout","time":1319.149351649,"data":"  [DeepNT (Neural Tomo, No Convex) ] MAE: 38.25 ± 1.46 ms | R2: 74.8% (243.3s)\n"}
+,{"stream_name":"stdout","time":1686.294510737,"data":"  [DeepNT (Static + Convex Gate)   ] MAE: 27.40 ± 2.14 ms | R2: 85.3% (367.1s)\n"}
+,{"stream_name":"stdout","time":23236.204281699,"data":"  [DeepNT+ (Full Dynamic, Ours)    ] MAE: 27.71 ± 1.83 ms | R2: 85.1% | Cov90: 71.3% | ECE: 0.171 (21549.9s) 🥇\n"}
+,{"stream_name":"stdout","time":23236.216439481,"data":"\n"}
+,{"stream_name":"stdout","time":23236.21646206,"data":"================================================================================\n"}
+,{"stream_name":"stdout","time":23236.216468572,"data":"📊 100% AUTHENTIC MASTER BENCHMARK TABLE (LEAKAGE-FREE)\n"}
+,{"stream_name":"stdout","time":23236.216474679,"data":"================================================================================\n"}
+,{"stream_name":"stdout","time":23236.229965663,"data":"                     Dataset                           Model        MAE  MAE_std         R2     Cov90      ECE\n"}
+,{"stream_name":"stdout","time":23236.22998794,"data":"   IPv4 (Expanded Max, Pure)                          Median  78.797363 0.000000  -0.355327       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.229995589,"data":"   IPv4 (Expanded Max, Pure)            Graph context median  77.871191 0.000000  -0.360584       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.230002285,"data":"   IPv4 (Expanded Max, Pure) Hop-count (Linear w/ Intercept)  79.080238 0.000000  -3.801215       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.23000848,"data":"   IPv4 (Expanded Max, Pure) Convex Tomography (Tuned Ridge)  45.661237 0.000000  60.157242       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.230014825,"data":"   IPv4 (Expanded Max, Pure)          GAT (Pure Spatial GNN)  54.921482 5.142180  47.655064       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.230021022,"data":"   IPv4 (Expanded Max, Pure)    GraphSAGE (Pure Spatial GNN)  53.656611 1.661126  49.156402       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.230026982,"data":"   IPv4 (Expanded Max, Pure) DeepNT (Neural Tomo, No Convex)  48.773056 4.965380  54.671013 78.082192 0.136016\n"}
+,{"stream_name":"stdout","time":23236.230032406,"data":"   IPv4 (Expanded Max, Pure)   DeepNT (Static + Convex Gate)  45.169271 0.719436  57.082262 81.963470 0.110103\n"}
+,{"stream_name":"stdout","time":23236.23003794,"data":"   IPv4 (Expanded Max, Pure)    DeepNT+ (Full Dynamic, Ours)  46.193801 0.690845  59.733069 81.278539 0.110902\n"}
+,{"stream_name":"stdout","time":23236.230043724,"data":"IPv6 (10-Graphs 41k, Proper)                          Median  94.027855 0.000000  -3.329194       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.230049544,"data":"IPv6 (10-Graphs 41k, Proper)            Graph context median  93.554211 0.000000   0.057786       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.230055338,"data":"IPv6 (10-Graphs 41k, Proper) Hop-count (Linear w/ Intercept) 111.839546 0.000000 -61.613905       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.23006068,"data":"IPv6 (10-Graphs 41k, Proper) Convex Tomography (Tuned Ridge)  32.779823 0.000000  80.477423       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.230089708,"data":"IPv6 (10-Graphs 41k, Proper)          GAT (Pure Spatial GNN)  38.757708 5.768476  74.598833       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.230094265,"data":"IPv6 (10-Graphs 41k, Proper)    GraphSAGE (Pure Spatial GNN)  36.776681 2.885855  77.365508       NaN      NaN\n"}
+,{"stream_name":"stdout","time":23236.230098518,"data":"IPv6 (10-Graphs 41k, Proper) DeepNT (Neural Tomo, No Convex)  38.246169 1.459660  74.837800 58.296227 0.306968\n"}
+,{"stream_name":"stdout","time":23236.230102608,"data":"IPv6 (10-Graphs 41k, Proper)   DeepNT (Static + Convex Gate)  27.399895 2.139854  85.273445 62.100031 0.274729\n"}
+,{"stream_name":"stdout","time":23236.230107898,"data":"IPv6 (10-Graphs 41k, Proper)    DeepNT+ (Full Dynamic, Ours)  27.708246 1.831984  85.149020 71.340306 0.171194\n"}
+,{"stream_name":"stdout","time":23236.230112279,"data":"================================================================================\n"}
+,{"stream_name":"stdout","time":23236.230116455,"data":"\n"}
+,{"stream_name":"stdout","time":23236.230120222,"data":"🎨 Generating 100% authentic publication-quality charts...\n"}
+,{"stream_name":"stdout","time":23236.71571582,"data":"✅ Saved authentic_uncertainty_calibration.png\n"}
+,{"stream_name":"stdout","time":23236.716374065,"data":"\n"}
+,{"stream_name":"stdout","time":23236.716389641,"data":"================================================================================\n"}
+,{"stream_name":"stdout","time":23236.71639568,"data":"🎉 100% AUTHENTIC ZERO-LEAKAGE BENCHMARKS COMPLETED!\n"}
+,{"stream_name":"stdout","time":23236.716401585,"data":"================================================================================\n"}
+,{"stream_name":"stderr","time":23245.580836895,"data":"/usr/local/lib/python3.13/dist-packages/mistune.py:435: SyntaxWarning: invalid escape sequence '\\|'\n"}
+,{"stream_name":"stderr","time":23245.580861481,"data":"  cells[i][c] = re.sub('\\\\\\\\\\|', '|', cell)\n"}
+,{"stream_name":"stderr","time":23245.898109216,"data":"/usr/local/lib/python3.13/dist-packages/nbconvert/filters/filter_links.py:36: SyntaxWarning: invalid escape sequence '\\_'\n"}
+,{"stream_name":"stderr","time":23245.898134814,"data":"  text = re.sub(r'_', '\\_', text) # Escape underscores in display text\n"}
+,{"stream_name":"stderr","time":23246.853890897,"data":"[NbConvertApp] Converting notebook __script__.ipynb to html\n"}
+,{"stream_name":"stderr","time":23248.143764368,"data":"[NbConvertApp] Writing 453892 bytes to __results__.html\n"}
+]

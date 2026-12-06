@@ -27,7 +27,10 @@ class ModelConfig:
     context_features: bool = True    # observation encoder: node-level summary of the context measurements
     tomography: bool = True          # additive path model y = A x + b with GNN-predicted edge latents x >= 0
     convex: bool = True              # ridge refinement of x from the context paths + learned fusion gate
+    anchor: str = 'edge'             # 'edge' (hop-proportional x0) | 'median' (median-anchored signed deviation)
     temporal: bool = False           # TGN memory + GRU + Transformer over the measurement history (causal only)
+    use_prefix: bool = False         # destination/tail /32 prefix embeddings (train-vocab + UNK)
+    use_geo: bool = False            # GeoLite2 path-level features (country + great-circle dist; off by default)
     uncertainty: bool = True         # heteroscedastic Gaussian head
     has_loss: bool = False           # packet-loss head (only trained where labels exist)
     history_k: int = 8
@@ -44,17 +47,34 @@ class DeepNTPlus(nn.Module):
         d = cfg.d
         for k in ('log_rtt_mean', 'log_rtt_std', 'rate_mean', 'rate_std', 'prior_edge_ms'):
             self.register_buffer(k, torch.tensor(float(norm[k])))
-        self.gnn = GNN(cfg.gnn_kind, cfg.node_dim + 2, d, cfg.gnn_layers, cfg.dropout, cfg.heads)
+        extra_n = norm.get('extra_node_dim', 0)
+        self.gnn = GNN(cfg.gnn_kind, cfg.node_dim + extra_n + 2, d, cfg.gnn_layers, cfg.dropout, cfg.heads)
         edge_feat_dim = cfg.edge_dim if cfg.edge_dim is not None else norm.get('edge_dim', 1)
         self.edge_mlp = nn.Sequential(nn.Linear(2 * d + edge_feat_dim + 1, d), nn.ReLU(), nn.Linear(d, 1))
         self.bias_raw = nn.Parameter(torch.zeros(()))
         self.path_enc = PathEncoder(d, cfg.heads, 1, cfg.dropout)
+        self.unseen_proj = nn.Linear(1, d)
+        nn.init.zeros_(self.unseen_proj.weight)
+        nn.init.zeros_(self.unseen_proj.bias)
+
+        in_extra_path = 0
+        if getattr(cfg, 'use_prefix', False) and norm.get('has_prefix', False):
+            self.prefix_emb = nn.Embedding(max(2, norm.get('prefix_vocab_size', 2)), 16)
+            in_extra_path += 3 * 16 + norm.get('path_topo_dim', 0)
+        else:
+            self.prefix_emb = None
+        if getattr(cfg, 'use_geo', False) and norm.get('has_path_geo', False):
+            self.country_emb = nn.Embedding(max(2, norm.get('country_vocab_size', 2)), 8)
+            in_extra_path += 8 + norm.get('path_geo_dim', 0)
+        else:
+            self.country_emb = None
+        self.path_extra_mlp = nn.Sequential(nn.Linear(in_extra_path, d), nn.ReLU(), nn.Linear(d, d)) if in_extra_path > 0 else None
         self.temporal = TemporalBranch(d, cfg.mem_dim, 16, cfg.history_k, cfg.heads, cfg.dropout) if cfg.temporal else None
         self.res_head = nn.Sequential(nn.Linear(2 * d, d), nn.ReLU(), nn.Linear(d, 1))
         nn.init.zeros_(self.res_head[-1].weight)
         nn.init.zeros_(self.res_head[-1].bias)
         self.alpha_raw = nn.Parameter(torch.tensor(math.log(math.e ** 10 - 1)))          # ridge strength, starts at 10
-        self.gate = nn.Sequential(nn.Linear(3, 16), nn.ReLU(), nn.Linear(16, 1))
+        self.gate = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 1))
         nn.init.constant_(self.gate[-1].bias, -2.0)                                      # anchor on convex estimate (residual form)
         self.var_head = nn.Sequential(nn.Linear(2 * d + 1, d), nn.ReLU(), nn.Linear(d, 1)) if cfg.uncertainty else None
         self.loss_head = nn.Sequential(nn.Linear(2 * d, d), nn.ReLU(), nn.Linear(d, 1)) if cfg.has_loss else None
@@ -77,7 +97,11 @@ class DeepNTPlus(nn.Module):
             Qc = g.Q[ctx]
             cnt = Qc.sum(0)
             mean_r = (Qc.T @ self._rate_z(y_ctx, g.hops[ctx])) / cnt.clamp(min=1)
-        h = self.gnn(torch.cat([g.x, torch.log1p(cnt).unsqueeze(-1), mean_r.unsqueeze(-1)], -1), g.edge_index)
+        node_parts = [g.x]
+        if g.extra_node_feat is not None:
+            node_parts.append(g.extra_node_feat)
+        node_parts.extend([torch.log1p(cnt).unsqueeze(-1), mean_r.unsqueeze(-1)])
+        h = self.gnn(torch.cat(node_parts, -1), g.edge_index)
 
         cov_e = A[ctx].sum(0) if n_ctx else torch.zeros(A.size(1), device=dev)
         hu, hv = h[g.edge_uv[:, 0]], h[g.edge_uv[:, 1]]
@@ -87,30 +111,70 @@ class DeepNTPlus(nn.Module):
 
         Z = self.path_enc(h, g.node_pad, g.node_mask)
         Zt = Z[tgt]
+        # Pure topology unseen-edge signal (always on, flag-independent)
+        unseen_e = (A[tgt] * (cov_e == 0).float()).sum(1) if n_ctx else g.hops[tgt]
+        Zt = Zt + self.unseen_proj(torch.log1p(unseen_e).unsqueeze(-1))
+
+        if self.path_extra_mlp is not None:
+            parts = []
+            if self.prefix_emb is not None and g.path_prefix_ids is not None:
+                p_ids = g.path_prefix_ids[tgt, :3]
+                if self.training:
+                    p_ids = p_ids.masked_fill(torch.rand_like(p_ids.float()) < 0.15, 0)
+                parts.extend([self.prefix_emb(p_ids[:, 0]), self.prefix_emb(p_ids[:, 1]), self.prefix_emb(p_ids[:, 2])])
+                if g.path_topo_feat is not None:
+                    parts.append(g.path_topo_feat[tgt])
+            if self.country_emb is not None and g.path_prefix_ids is not None and g.path_geo_feat is not None:
+                c_ids = g.path_prefix_ids[tgt, 3]
+                if self.training:
+                    c_ids = c_ids.masked_fill(torch.rand_like(c_ids.float()) < 0.15, 0)
+                parts.extend([self.country_emb(c_ids), g.path_geo_feat[tgt]])
+            if parts:
+                Zt = Zt + self.path_extra_mlp(torch.cat(parts, -1))
         c = torch.zeros(n_t, cfg.d, device=dev)
         if self.temporal is not None:
             r_ctx = self.z_of(y_ctx) if n_ctx else torch.zeros(0, device=dev)
             c = self.temporal(Z, g.node_pad, g.node_mask, A, N, ctx, tgt, g.t[ctx], g.t[tgt], r_ctx)
 
         y_add = A[tgt] @ x_e + b
-        base = torch.log1p(y_add) if cfg.tomography else self.log_rtt_mean.expand(n_t)
+        if getattr(cfg, 'anchor', 'edge') == 'median' and n_ctx:
+            ctx_med_log = torch.log1p(y_ctx.median())
+            base = 0.5 * (ctx_med_log + torch.log1p(y_add)) if cfg.tomography else ctx_med_log.expand(n_t)
+        else:
+            base = torch.log1p(y_add) if cfg.tomography else self.log_rtt_mean.expand(n_t)
         y_g = torch.expm1((base + self.log_rtt_std * self.res_head(torch.cat([Zt, c], -1)).squeeze(-1)).clamp(max=12.0))
 
         cov_p = ((A[tgt] * (cov_e > 0).float()).sum(1) / g.hops[tgt]) if n_ctx else torch.zeros(n_t, device=dev)
         lam = torch.zeros(n_t, device=dev)
         y_c = y_g
         if cfg.convex and cfg.tomography and n_ctx:
-            Ac = torch.cat([A[ctx], torch.ones(n_ctx, 1, device=dev)], 1)
-            ctx_rate = (y_ctx / g.hops[ctx].clamp(min=1.0)).median().clamp(min=0.1)
-            scale = (ctx_rate / self.prior_edge_ms).clamp(0.2, 5.0)
-            x0 = torch.cat([x_e * scale, b.view(1)])
             alpha = F.softplus(self.alpha_raw) + 1e-3
-            resid = y_ctx - Ac @ x0
-            K = Ac @ Ac.T + alpha * torch.eye(n_ctx, device=dev)
-            x_ref = (x0 + Ac.T @ torch.linalg.solve(K, resid)).clamp(min=0)                # min ||Ax-y||^2 + alpha ||x-x0||^2
-            y_c = torch.cat([A[tgt], torch.ones(n_t, 1, device=dev)], 1) @ x_ref
+            if getattr(cfg, 'anchor', 'edge') == 'median':
+                med = y_ctx.median()
+                Ac = A[ctx]
+                resid = y_ctx - med
+                K = Ac @ Ac.T + alpha * torch.eye(n_ctx, device=dev)
+                x_ref = Ac.T @ torch.linalg.solve(K, resid)
+                y_c = (med + A[tgt] @ x_ref).clamp(min=0.0)
+            else:
+                Ac = torch.cat([A[ctx], torch.ones(n_ctx, 1, device=dev)], 1)
+                ctx_rate = (y_ctx / g.hops[ctx].clamp(min=1.0)).median().clamp(min=0.1)
+                scale = (ctx_rate / self.prior_edge_ms).clamp(0.2, 5.0)
+                x0 = torch.cat([x_e * scale, b.view(1)])
+                resid = y_ctx - Ac @ x0
+                K = Ac @ Ac.T + alpha * torch.eye(n_ctx, device=dev)
+                x_ref = (x0 + Ac.T @ torch.linalg.solve(K, resid)).clamp(min=0)                # min ||Ax-y||^2 + alpha ||x-x0||^2
+                y_c = torch.cat([A[tgt], torch.ones(n_t, 1, device=dev)], 1) @ x_ref
             rel = (resid.abs() / y_ctx.clamp(min=1)).mean()
-            gate_in = torch.stack([cov_p, torch.full((n_t,), math.log1p(n_ctx) / 5, device=dev), rel.expand(n_t)], -1)
+            unseen_n = ((cnt[g.node_pad[tgt]] == 0) & g.node_mask[tgt]).float().sum(1)
+            gate_in = torch.stack([
+                cov_p,
+                torch.full((n_t,), math.log1p(n_ctx) / 5, device=dev),
+                rel.expand(n_t),
+                torch.log1p(g.hops[tgt]) / 4.0,
+                torch.log1p(unseen_e) / 4.0,
+                torch.log1p(unseen_n) / 4.0,
+            ], -1)
             g_res = torch.sigmoid(self.gate(gate_in).squeeze(-1))
             lam = 1.0 - g_res
             y_hat = y_c + g_res * (y_g - y_c)

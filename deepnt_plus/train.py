@@ -22,7 +22,7 @@ from .metrics import regression_metrics, calibration_metrics
 @dataclass
 class TrainConfig:
     epochs: int = 150
-    lr: float = 2e-3
+    lr: float = 1e-3
     weight_decay: float = 1e-4
     patience: int = 20
     ctx_frac: tuple = (0.25, 0.55)           # Centered around the 0.45 evaluation observation rate
@@ -31,13 +31,14 @@ class TrainConfig:
     n_blocks: int = 6
     loss_type: str = 'laplace'               # laplace (robust, MAE-aligned) | gaussian
     mse_weight: float = 0.5
+    ms_mae_weight: float = 0.1               # scale-normalised ms-space MAE term to align with test MAE
     tomo_weight: float = 0.5
     loss_weight: float = 0.5
     grad_clip: float = 1.0
     mc_samples: int = 20
     use_cosine_lr: bool = True
     eta_min: float = 1e-5
-    residual_reg_weight: float = 0.05
+    residual_reg_weight: float = 0.02
     episodes_per_graph: int = 8              # Multiple episodes per graph per epoch (solves gradient step deficiency)
     val_masks: int = 4                       # Multi-mask smoothed validation to stabilize checkpoint selection
 
@@ -46,6 +47,8 @@ class TrainConfig:
 
 
 def causal_blocks(g, ctx, tgt, n_blocks):
+    if not tgt.numel() or not ctx.numel() or not (g.t.max() > g.t.min()):
+        return [(ctx, tgt)]
     order = tgt[torch.argsort(g.t[tgt])]
     blocks = []
     for chunk in torch.tensor_split(order, n_blocks):
@@ -98,6 +101,11 @@ def compute_loss(model, g, ctx, tgt, cfg):
             loss = loss + cfg.tomo_weight * torch.abs(model.z_of(out['y_add_ctx']) - model.z_of(g.y[ctx])).mean()
         else:
             loss = loss + cfg.tomo_weight * ((model.z_of(out['y_add_ctx']) - model.z_of(g.y[ctx])) ** 2).mean()
+
+    # Scale-normalised ms-space MAE alignment term
+    if getattr(cfg, 'ms_mae_weight', 0.0) > 0:
+        scale_ms = g.y[ctx].median().clamp(min=1.0) if ctx.numel() else model.prior_edge_ms
+        loss = loss + cfg.ms_mae_weight * (out['y_hat'] - g.y[tgt]).abs().mean() / scale_ms
 
     # Residual regularization penalty: keep neural refinement bounded
     if getattr(cfg, 'residual_reg_weight', 0.0) > 0 and 'y_convex' in out and 'y_hat' in out:

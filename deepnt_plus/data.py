@@ -3,6 +3,8 @@
 Model inputs and targets are kept apart: `GraphData.y` holds the true RTT of every path, but the model only
 ever receives `y[ctx]` for the context (observed) paths, never `y[tgt]`.
 """
+import json
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +41,10 @@ class GraphData:
     ok: torch.Tensor               # [M] bool: not flagged as an RTT outlier
     monitor: list
     loss: torch.Tensor             # [M] packet loss in [0, 1], NaN where unavailable
+    path_geo_feat: torch.Tensor = None    # [M, 3] standardised GeoLite2 [log1p(dist_km), log1p(phys_lb_ms), is_geo_valid]
+    path_topo_feat: torch.Tensor = None   # [M, 1] standardised prefix-topology features (log1p(cross_p48_count))
+    path_prefix_ids: torch.Tensor = None  # [M, 4] train-vocab ids: [dst_p32, tail1_p32, tail2_p32, dst_country]
+    extra_node_feat: torch.Tensor = None  # [N, K] optional extra structural/address node features (e.g. bfs_depth, is_leaf, iid_type)
 
     @property
     def n_paths(self):
@@ -72,10 +78,11 @@ def load_dataset(processed_dir, holdout_monitor=None, use_geo=False):
     paths = pd.read_csv(proc / 'paths_all.csv', dtype={'graph_id': str, 'path_id': str}, keep_default_na=False)
     truth = pd.read_csv(proc / 'path_ground_truth.csv', dtype={'path_id': str}, keep_default_na=False).set_index('path_id')
 
-    # Parse authentic timestamps from measurement_time UTC (reject synthetic 2026-01-01 placeholders in IPv6)
+    # Parse authentic timestamps from measurement_time UTC and reject synthetic/wrapped placeholders
     t_all = pd.to_datetime(paths['measurement_time'].replace('', np.nan), errors='coerce', utc=True)
-    is_synthetic_ts = bool(t_all.notna().any() and (t_all.min().year == 2026 and t_all.min().month == 1 and t_all.min().day == 1))
-    has_real_timestamps = bool(t_all.notna().any() and (t_all.max() > t_all.min()) and not is_synthetic_ts)
+    span_h = (t_all.max() - t_all.min()).total_seconds() / 3600.0 if t_all.notna().any() else 0.0
+    is_synthetic_ts = bool(t_all.notna().any() and (span_h < 24.0 or t_all.nunique() < 0.1 * len(t_all)))
+    has_real_timestamps = bool(t_all.notna().any() and not is_synthetic_ts)
     if has_real_timestamps:
         t0 = t_all.min()
         paths['t_hours'] = (t_all - t0).dt.total_seconds() / 3600.0
@@ -109,6 +116,46 @@ def load_dataset(processed_dir, holdout_monitor=None, use_geo=False):
         else:
             geo_stats = (0.0, 1.0)
 
+    EXTRA_NODE_COLS = ['bfs_depth', 'is_leaf', 'iid_type']
+    has_extra_node = set(EXTRA_NODE_COLS) <= set(nodes.columns)
+    extra_node_stats = {}
+    if has_extra_node:
+        for c in EXTRA_NODE_COLS:
+            node_frame[c] = pd.to_numeric(node_frame[c], errors='coerce')
+        tr_en = node_frame[node_frame['graph_id'].map(split_of) == 'train']
+        for c in EXTRA_NODE_COLS:
+            m = float(tr_en[c].mean())
+            s = float(tr_en[c].std())
+            extra_node_stats[c] = (m, s if s > 0 else 1.0)
+
+    has_extra_edge = {'cross_p48', 'mean_hop_pos'} <= set(edges.columns)
+    if has_extra_edge:
+        tr_ed = edges[edges['graph_id'].map(split_of) == 'train']
+        cp_s = (float(tr_ed['cross_p48'].astype(float).mean()), float(tr_ed['cross_p48'].astype(float).std()) or 1.0)
+        hp_s = (float(tr_ed['mean_hop_pos'].astype(float).mean()), float(tr_ed['mean_hop_pos'].astype(float).std()) or 1.0)
+
+    has_prefix = {'dst_p32', 'tail_p32_1', 'tail_p32_2'} <= set(paths.columns)
+    has_cross_cnt = 'cross_p48_count' in paths.columns
+    has_path_geo = bool(use_geo and ({'src_dst_dist_km', 'phys_lb_ms', 'dst_country'} <= set(paths.columns)))
+    prefix_vocab, country_vocab = {}, {}
+    tr_p = paths[paths['graph_id'].map(split_of) == 'train']
+    if has_prefix:
+        p_counts = Counter()
+        for col in ('dst_p32', 'tail_p32_1', 'tail_p32_2'):
+            p_counts.update(v for v in tr_p[col].astype(str) if v and v != 'UNK')
+        # Only prefixes seen >= 5 times in train get an ID; unseen/rare map to 0 (<UNK>)
+        prefix_vocab = {p: i + 1 for i, p in enumerate(p for p, c in sorted(p_counts.items()) if c >= 5)}
+    if has_cross_cnt:
+        tr_cc = np.log1p(pd.to_numeric(tr_p['cross_p48_count'], errors='coerce').clip(lower=0).dropna())
+        p_cc_stats = (float(tr_cc.mean()) if len(tr_cc) else 0.0, float(tr_cc.std()) if len(tr_cc) > 1 and tr_cc.std() > 0 else 1.0)
+    if has_path_geo:
+        c_counts = Counter(v for v in tr_p['dst_country'].astype(str) if v and v != 'UNK')
+        country_vocab = {cc: i + 1 for i, cc in enumerate(cc for cc, c in sorted(c_counts.items()) if c >= 5)}
+        tr_d = np.log1p(pd.to_numeric(tr_p['src_dst_dist_km'], errors='coerce').clip(lower=0).dropna())
+        tr_lb = np.log1p(pd.to_numeric(tr_p['phys_lb_ms'], errors='coerce').clip(lower=0).dropna())
+        p_dist_stats = (float(tr_d.mean()) if len(tr_d) else 0.0, float(tr_d.std()) if len(tr_d) > 1 and tr_d.std() > 0 else 1.0)
+        p_lb_stats = (float(tr_lb.mean()) if len(tr_lb) else 0.0, float(tr_lb.std()) if len(tr_lb) > 1 and tr_lb.std() > 0 else 1.0)
+
     graphs = {}
     for gid in graph_ids:
         nf = node_frame[node_frame['graph_id'] == gid].reset_index(drop=True)
@@ -126,9 +173,13 @@ def load_dataset(processed_dir, holdout_monitor=None, use_geo=False):
                 np.log1p(ef['geo_distance_km'].astype(float).clip(lower=0)).fillna(geo_stats[0]).to_numpy(),
                 *geo_stats,
             )
-            e_feat = np.stack([f_count, f_geo], axis=1)
+            e_cols = [f_count, f_geo]
         else:
-            e_feat = f_count[:, None]
+            e_cols = [f_count]
+        if has_extra_edge:
+            e_cols.append(_standardise(ef['cross_p48'].astype(float).to_numpy(), *cp_s))
+            e_cols.append(_standardise(ef['mean_hop_pos'].astype(float).to_numpy(), *hp_s))
+        e_feat = np.stack(e_cols, axis=1)
         A = sp.load_npz(proc / 'tomography' / f'A_{gid}.npz').toarray().astype(np.float32)
         assert A.shape == (len(pf), len(ef)), f"{gid}: A shape {A.shape} != paths x edges"
 
@@ -146,6 +197,34 @@ def load_dataset(processed_dir, holdout_monitor=None, use_geo=False):
 
         t = pf['t_hours'].fillna(pf['t_hours'].median()).fillna(0.0).to_numpy(float)
         loss = pd.to_numeric(gt['packet_loss'], errors='coerce').to_numpy(float)
+        pg_feat, pt_feat, pg_ids = None, None, None
+        if has_prefix or has_path_geo:
+            p_cols = [
+                [prefix_vocab.get(str(v).strip(), 0) for v in pf['dst_p32']] if has_prefix else [0] * len(pf),
+                [prefix_vocab.get(str(v).strip(), 0) for v in pf['tail_p32_1']] if has_prefix else [0] * len(pf),
+                [prefix_vocab.get(str(v).strip(), 0) for v in pf['tail_p32_2']] if has_prefix else [0] * len(pf),
+                [country_vocab.get(str(v).strip(), 0) for v in pf['dst_country']] if has_path_geo else [0] * len(pf),
+            ]
+            pg_ids = torch.tensor(np.stack(p_cols, axis=1), dtype=torch.long)
+        if has_cross_cnt:
+            cc_raw = pd.to_numeric(pf['cross_p48_count'], errors='coerce').clip(lower=0).to_numpy(float)
+            pt_feat = torch.tensor(
+                _standardise(np.nan_to_num(np.log1p(cc_raw), nan=p_cc_stats[0]), *p_cc_stats)[:, None],
+                dtype=torch.float32,
+            )
+        if has_path_geo:
+            d_raw = pd.to_numeric(pf['src_dst_dist_km'], errors='coerce').clip(lower=0).to_numpy(float)
+            lb_raw = pd.to_numeric(pf['phys_lb_ms'], errors='coerce').clip(lower=0).to_numpy(float)
+            valid = (~np.isnan(d_raw)).astype(np.float32)
+            d_log = _standardise(np.nan_to_num(np.log1p(d_raw), nan=p_dist_stats[0]), *p_dist_stats)
+            lb_log = _standardise(np.nan_to_num(np.log1p(lb_raw), nan=p_lb_stats[0]), *p_lb_stats)
+            pg_feat = torch.tensor(np.stack([d_log, lb_log, valid], axis=1), dtype=torch.float32)
+        ex_nf = None
+        if has_extra_node:
+            ex_nf = torch.tensor(np.stack([
+                _standardise(nf[c].fillna(extra_node_stats[c][0]).to_numpy(float), *extra_node_stats[c])
+                for c in EXTRA_NODE_COLS
+            ], axis=1), dtype=torch.float32)
         graphs[gid] = GraphData(
             gid=gid, split=split_of[gid], x=torch.tensor(feats, dtype=torch.float32), node_ids=list(nf['node_id']),
             edge_uv=torch.tensor(uv), edge_feat=torch.tensor(e_feat, dtype=torch.float32),
@@ -156,7 +235,8 @@ def load_dataset(processed_dir, holdout_monitor=None, use_geo=False):
             y=torch.tensor(pd.to_numeric(gt['rtt_ms']).to_numpy(float), dtype=torch.float32),
             observed=torch.tensor(pf['observed'].to_numpy(int) == 1),
             ok=torch.tensor(~gt['quality_flag'].astype(str).str.contains('rtt_outlier').to_numpy()),
-            monitor=list(pf['monitor_id']), loss=torch.tensor(loss, dtype=torch.float32))
+            monitor=list(pf['monitor_id']), loss=torch.tensor(loss, dtype=torch.float32),
+            path_geo_feat=pg_feat, path_topo_feat=pt_feat, path_prefix_ids=pg_ids, extra_node_feat=ex_nf)
 
     tr = [g for g in graphs.values() if g.split == 'train']
     y = torch.cat([g.y[g.ok & g.observed] for g in tr])
@@ -169,8 +249,15 @@ def load_dataset(processed_dir, holdout_monitor=None, use_geo=False):
         'rate_mean': float(rate.mean()), 'rate_std': float(rate.std() or 1.0),
         'prior_edge_ms': float((y / hops.clamp(min=1.0)).median().clamp(min=1.0)),
         'node_stats': node_stats, 'edge_stats': edge_stats,
-        'edge_dim': 2 if has_geo else 1,
+        'edge_dim': (2 if has_geo else 1) + (2 if has_extra_edge else 0),
+        'extra_node_dim': len(EXTRA_NODE_COLS) if has_extra_node else 0,
+        'path_topo_dim': 1 if has_cross_cnt else 0,
+        'path_geo_dim': 3 if has_path_geo else 0,
+        'prefix_vocab_size': len(prefix_vocab) + 1 if has_prefix else 0,
+        'country_vocab_size': len(country_vocab) + 1 if has_path_geo else 0,
         'has_real_timestamps': has_real_timestamps,
+        'has_prefix': has_prefix,
+        'has_path_geo': has_path_geo,
     }
     return graphs, norm
 

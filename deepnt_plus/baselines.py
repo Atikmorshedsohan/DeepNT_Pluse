@@ -82,14 +82,27 @@ def run_structural_baselines(graphs, seed=0):
                 continue
             idx = torch.nonzero(~g.observed & g.ok).squeeze(-1)
             frames.append(_frame(g, idx.tolist(), predict(X[g.gid][idx.numpy()]), name).assign(hyperparameter=hyper))
+    global_med = float(np.median(ytr))
+    for g in graphs.values():
+        if g.split == 'train':
+            continue
+        idx = torch.nonzero(~g.observed & g.ok).squeeze(-1)
+        ctx_m = g.observed & g.ok
+        g_med = float(np.median(g.y[ctx_m].numpy())) if ctx_m.any() else global_med
+        frames.append(_frame(g, idx.tolist(), np.full(len(idx), g_med), 'Graph context median').assign(hyperparameter=None))
     return pd.concat(frames, ignore_index=True)
 
 
-def convex_tomography(g, alpha, edge_ms=None, intercept=0.0):
-    """Classical tomography: min ||A x - y||^2 + alpha ||x - x0||^2, x >= 0 (x0 = constant per-edge prior),
-    fitted on the observed paths of this graph and applied to the hidden ones."""
+def convex_tomography(g, alpha, edge_ms=None, intercept=0.0, anchor='edge'):
+    """Classical tomography: 'edge' uses hop-proportional prior x0 >= 0; 'median' uses median-anchored signed deviation."""
     ctx, tgt = eval_episode(g)
     A = g.A.numpy()
+    if anchor == 'median':
+        med = float(np.median(g.y[ctx].numpy()))
+        Ac = A[ctx.numpy()]
+        resid = g.y[ctx].numpy() - med
+        x_ref = Ac.T @ np.linalg.solve(Ac @ Ac.T + alpha * np.eye(len(ctx)), resid)
+        return tgt.tolist(), np.clip(med + A[tgt.numpy()] @ x_ref, 0, None)
     Ac = np.hstack([A[ctx.numpy()], np.ones((len(ctx), 1))])
     if edge_ms is None:
         ctx_m = g.observed & g.ok
@@ -100,7 +113,7 @@ def convex_tomography(g, alpha, edge_ms=None, intercept=0.0):
     return tgt.tolist(), np.hstack([A[tgt.numpy()], np.ones((len(tgt), 1))]) @ x
 
 
-def causal_convex_tomography(g, alpha, cfg, edge_ms=None, intercept=0.0):
+def causal_convex_tomography(g, alpha, cfg, edge_ms=None, intercept=0.0, anchor='edge'):
     """Causal tomography: solves classical ridge tomography block-by-block,
     matching the exact causal context available to causal neural models."""
     ctx, tgt = eval_episode(g)
@@ -113,6 +126,11 @@ def causal_convex_tomography(g, alpha, cfg, edge_ms=None, intercept=0.0):
             continue
         all_tgt.extend(t_idx.tolist())
         if c_idx.numel() == 0:
+            if anchor == 'median':
+                ctx_m = g.observed & g.ok
+                med = float(np.median(g.y[ctx_m].numpy())) if ctx_m.any() else 50.0
+                all_pred.extend(np.full(len(t_idx), med).tolist())
+                continue
             if edge_ms is None:
                 ctx_m = g.observed & g.ok
                 e_prior = float(np.median((g.y[ctx_m] / g.hops[ctx_m]).numpy())) if ctx_m.any() else 5.0
@@ -120,6 +138,14 @@ def causal_convex_tomography(g, alpha, cfg, edge_ms=None, intercept=0.0):
                 e_prior = edge_ms
             x0 = np.concatenate([np.full(A.shape[1], e_prior), [intercept]])
             pred_chunk = np.hstack([A[t_idx.numpy()], np.ones((len(t_idx), 1))]) @ x0
+            all_pred.extend(pred_chunk.tolist())
+            continue
+        if anchor == 'median':
+            med = float(np.median(g.y[c_idx].numpy()))
+            Ac = A[c_idx.numpy()]
+            resid = g.y[c_idx].numpy() - med
+            x_ref = Ac.T @ np.linalg.solve(Ac @ Ac.T + alpha * np.eye(len(c_idx)), resid)
+            pred_chunk = np.clip(med + A[t_idx.numpy()] @ x_ref, 0, None)
             all_pred.extend(pred_chunk.tolist())
             continue
         Ac = np.hstack([A[c_idx.numpy()], np.ones((len(c_idx), 1))])
@@ -136,7 +162,7 @@ def causal_convex_tomography(g, alpha, cfg, edge_ms=None, intercept=0.0):
     return all_tgt, np.array(all_pred)
 
 
-def run_convex_baseline(graphs, norm=None, alphas=(0.1, 1, 10, 100, 1000), warm_start=True, cfg=None):
+def run_convex_baseline(graphs, norm=None, alphas=(0.1, 1, 10, 100, 1000), warm_start=True, cfg=None, anchor='edge'):
     is_causal = cfg is not None and getattr(cfg, 'causal', False)
     model_name = 'Convex tomography (causal)' if is_causal else 'Convex tomography (classical)'
     def frames_for(split, alpha):
@@ -145,9 +171,9 @@ def run_convex_baseline(graphs, norm=None, alphas=(0.1, 1, 10, 100, 1000), warm_
             if g.split == split:
                 prior = None if warm_start else (norm['prior_edge_ms'] if norm else None)
                 if is_causal:
-                    res.append(_frame(g, *causal_convex_tomography(g, alpha, cfg, prior), model_name))
+                    res.append(_frame(g, *causal_convex_tomography(g, alpha, cfg, prior, anchor=anchor), model_name))
                 else:
-                    res.append(_frame(g, *convex_tomography(g, alpha, prior), model_name))
+                    res.append(_frame(g, *convex_tomography(g, alpha, prior, anchor=anchor), model_name))
         return res
     val_mae = {a: np.mean(np.abs(np.concatenate([(f['y_pred'] - f['y_true']).to_numpy() for f in frames_for('val', a)])))
                for a in alphas}
