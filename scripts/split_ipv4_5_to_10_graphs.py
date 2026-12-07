@@ -138,13 +138,59 @@ def split_5_to_10():
                   f"monitors={sorted(sub_pf['monitor_id'].unique())}")
 
     sp.save_npz(tomo_dir / 'A_matrix.npz', sp.block_diag(A_blocks, format='csr'))
-    pd.DataFrame(new_node_rows).to_csv(IPV4_DIR / 'node_features.csv', index=False)
-    pd.DataFrame(new_edge_rows).to_csv(IPV4_DIR / 'edge_features.csv', index=False)
+    df_n = pd.DataFrame(new_node_rows)
+    df_e = pd.DataFrame(new_edge_rows)
+    df_n.to_csv(IPV4_DIR / 'node_features.csv', index=False)
+    df_e.to_csv(IPV4_DIR / 'edge_features.csv', index=False)
     df_p = pd.DataFrame(new_path_rows)
     df_p.to_csv(IPV4_DIR / 'paths_all.csv', index=False)
     df_p[df_p['observed'] == 1].to_csv(IPV4_DIR / 'paths_observed.csv', index=False)
     df_p[df_p['observed'] == 0].to_csv(IPV4_DIR / 'paths_unobserved.csv', index=False)
     truth_df.to_csv(IPV4_DIR / 'path_ground_truth.csv', index=False)
+
+    # Rebuild stale auxiliary artifacts (A_rows, A_cols, graphs/*.csv, tgn/events.csv, normalization.json)
+    a_rows = [{'global_row': i, 'graph_id': r.graph_id, 'path_id': r.path_id} for i, r in enumerate(df_p.itertuples(index=False))]
+    a_cols = [{'graph_id': r.graph_id, 'edge_id': r.edge_id} for r in df_e.itertuples(index=False)]
+    pd.DataFrame(a_rows).to_csv(tomo_dir / 'A_rows.csv', index=False)
+    pd.DataFrame(a_cols).to_csv(tomo_dir / 'A_cols.csv', index=False)
+
+    graphs_dir = IPV4_DIR / 'graphs'
+    if graphs_dir.exists():
+        for old_f in graphs_dir.glob('*.csv'):
+            old_f.unlink()
+    graphs_dir.mkdir(parents=True, exist_ok=True)
+    for g_id, sub in df_p.groupby('graph_id'):
+        sub.to_csv(graphs_dir / f'{g_id}.csv', index=False)
+
+    tgn_dir = IPV4_DIR / 'tgn'
+    tgn_dir.mkdir(parents=True, exist_ok=True)
+    obs_ev = df_p[df_p['observed'] == 1].merge(truth_df[['path_id', 'rtt_ms']], on='path_id', how='left')
+    obs_ev = obs_ev.sort_values('measurement_time').reset_index(drop=True)
+    pd.DataFrame({
+        'event_id': [f'ev_{i:06d}' for i in range(len(obs_ev))],
+        'timestamp': obs_ev['measurement_time'],
+        'source_node': obs_ev['source_node'],
+        'destination_node': obs_ev['destination_node'],
+        'event_type': 'path_rtt',
+        'value_rtt_ms': obs_ev['rtt_ms'],
+        'provenance': 'caida_ark_ipv4',
+        'quality_flag': obs_ev['quality_flag'],
+        'graph_id': obs_ev['graph_id'],
+        'path_id': obs_ev['path_id'],
+    }).to_csv(tgn_dir / 'events.csv', index=False)
+
+    log_cols = {'interface_count', 'degree', 'betweenness_centrality', 'k_core'}
+    feat_cols = ['interface_count', 'degree', 'norm_degree', 'clustering_coeff',
+                 'pagerank', 'closeness_centrality', 'betweenness_centrality', 'k_core']
+    tr_n = df_n[df_n['graph_id'].isin(df_p[df_p['split'] == 'train']['graph_id'].unique())].copy()
+    for c in log_cols:
+        tr_n[c] = np.log1p(tr_n[c].astype(float).clip(lower=0))
+    tr_y = np.log1p(truth_df.loc[(truth_df['split'] == 'train') & (truth_df['observed'] == 1) & (truth_df['quality_flag'] == 'ok'), 'rtt_ms'].astype(float))
+    (IPV4_DIR / 'normalization.json').write_text(json.dumps({
+        'fit_on': 'train graphs only',
+        'node_features': {c: {'mean': float(tr_n[c].mean()), 'std': float(tr_n[c].std() or 1.0)} for c in feat_cols},
+        'log1p_rtt_ms': {'mean': float(tr_y.mean()), 'std': float(tr_y.std() or 1.0)},
+    }, indent=2))
 
     (IPV4_DIR / 'config.json').write_text(json.dumps({
         'dataset': 'IPv4 CAIDA Ark Traceroutes (10-Graph Expanded Max)',

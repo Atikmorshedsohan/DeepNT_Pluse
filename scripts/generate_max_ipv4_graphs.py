@@ -112,15 +112,12 @@ def main():
     intra_links = defaultdict(dict)  # gid -> (u, v) -> link_id
     neighbor_candidates = defaultdict(lambda: defaultdict(list))  # gid -> neighbor -> [(u, link_id)]
 
-    MAX_LINES_SCAN = 40_000_000  # Scan 40M lines (~20 seconds) for rich link expansion
     scan_start = time.time()
     n_scanned = 0
 
     with open(LINKS_FILE_NEW, 'r', errors='ignore') as f:
         for line in f:
             n_scanned += 1
-            if n_scanned > MAX_LINES_SCAN:
-                break
             if not line.startswith('link '):
                 continue
             parts = line.split()
@@ -204,7 +201,7 @@ def main():
         nid = row['node_id']
         if pd.notna(row.get('latitude')) and pd.notna(row.get('longitude')):
             node_geo_data[nid] = {
-                'country': row.get('country', 'US'),
+                'country': row.get('country', 'UNKNOWN'),
                 'latitude': float(row['latitude']),
                 'longitude': float(row['longitude']),
             }
@@ -222,7 +219,7 @@ def main():
             if len(parts) >= 8:
                 nid = parts[1].rstrip(':')
                 if nid in all_graph_nodes and nid not in node_geo_data:
-                    country = parts[3] if len(parts) > 3 else 'US'
+                    country = parts[3] if len(parts) > 3 else 'UNKNOWN'
                     try:
                         lat = float(parts[6])
                         lon = float(parts[7])
@@ -268,7 +265,17 @@ def main():
         clus = nx.clustering(G)
         pr = nx.pagerank(G, alpha=0.85, max_iter=100)
         core = nx.core_number(G)
-        clo = nx.closeness_centrality(G) if N <= 5000 else {}
+        clo = nx.closeness_centrality(G) if N <= 500 else {}
+        if N > 500:
+            rng_c = np.random.default_rng(SEED)
+            lms = rng_c.choice(list(G.nodes()), size=min(128, N), replace=False)
+            dsum, rcnt = Counter(), Counter()
+            for lm in lms:
+                for tgt, dv in nx.single_source_shortest_path_length(G, lm).items():
+                    if dv > 0:
+                        dsum[tgt] += dv
+                        rcnt[tgt] += 1
+            clo = {nd: (rcnt[nd] / dsum[nd]) * (rcnt[nd] / max(1, len(lms) - 1)) if dsum[nd] > 0 else 0.0 for nd in G.nodes()}
         bet = nx.betweenness_centrality(G, k=min(N, 300), seed=SEED)
 
         for n in sorted(G.nodes()):
@@ -285,7 +292,7 @@ def main():
                 'betweenness_centrality': bet.get(n, 0.0),
                 'k_core': core.get(n, 1),
                 'asn': pd.NA,
-                'country': geo.get('country', 'US'),
+                'country': geo.get('country', 'UNKNOWN'),
                 'latitude': geo.get('latitude', np.nan),
                 'longitude': geo.get('longitude', np.nan),
             })
@@ -378,7 +385,10 @@ def main():
     print(f"\n[6/7] Computing train-only normalization & TGN events ...")
     NODE_FEAT_COLS = ['interface_count', 'degree', 'norm_degree', 'clustering_coeff', 'pagerank',
                       'closeness_centrality', 'betweenness_centrality', 'k_core']
-    train_nodes = df_nodes[df_nodes['graph_id'].map(SPLIT_MAP) == 'train']
+    LOG_COLS = {'interface_count', 'degree', 'betweenness_centrality', 'k_core'}
+    train_nodes = df_nodes[df_nodes['graph_id'].map(SPLIT_MAP) == 'train'].copy()
+    for c in LOG_COLS:
+        train_nodes[c] = np.log1p(train_nodes[c].astype(float).clip(lower=0))
     
     # Ground truth & paths
     paths_obs = paths_all_src[paths_all_src['observed'] == 1].merge(

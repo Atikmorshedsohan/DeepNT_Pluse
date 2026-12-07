@@ -1,19 +1,21 @@
 r"""
-Build a Clean, Gap-Free, Loop-Free 10-Graph IPv4 Dataset (11,700 unique paths)
-from C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\real_rtt\caida_real_rtt_supervised.csv.
+Build a Clean, Gap-Free, Loop-Free 10-Graph IPv4 Dataset from
+C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\real_rtt\caida_real_rtt_supervised.csv.
 
-Enforces strict physical & schema parity with Dataset_Build.ipynb and deepnt_plus/data.py:
+Note: Uses IP-level router nodes and edges directly from traceroute hops (without ITDK
+alias resolution or ITDK link verification); schema-compatible with deepnt_plus/data.py.
 - Rejects unresponsive_hop_gap / hop_parse_mismatch (contiguous hop_numbers 1..K required)
-- Rejects destination_not_at_end and prepends source_ip so paths span monitor -> destination
+- Recovers destination_ip at end when destination_hop_number == len(nums) + 1; prepends source_ip
 - Rejects loop_in_path (no repeated IPs)
+- Deduplicates identical routes deterministically by earliest start_time
 - QC thresholds: 0.05 <= rtt_ms <= 1000.0 ('ok'), else 'rtt_outlier_low' / 'rtt_outlier_high'
-- interface_count = 1 (IP-level node)
-- path_count_all = count over all paths in the graph (matching Dataset_Build & data.py)
-- geo_distance_km = NaN when coordinates are unavailable (never 0.0)
+- interface_count = 1 (IP-level node), path_count_all = all-path count, geo_distance_km = NaN if unavailable
+- Measures cross-split node/edge Jaccard overlap and fits train-only normalization with LOG_COLUMNS
 """
 
 import json
 import math
+import re
 import time
 from collections import Counter
 from pathlib import Path
@@ -55,6 +57,7 @@ NODE_FEAT_COLS = [
     "betweenness_centrality",
     "k_core",
 ]
+LOG_COLUMNS = {"interface_count", "degree", "betweenness_centrality", "k_core"}
 
 
 def haversine_km(lat1, lon1, lat2, lon2):
@@ -106,22 +109,36 @@ def main():
     df["rtt_ms"] = df["destination_rtt_ms"].astype(float) / unit_scale
     print(f"RTT unit detected: {raw_unit} (raw median={raw_med:.1f} -> {df['rtt_ms'].median():.2f} ms)")
 
+    # Sort chronologically so duplicate-route deduplication keeps the earliest measurement
+    df["_ts_sort"] = pd.to_datetime(df["start_time"], errors="coerce", utc=True)
+    df = df.sort_values("_ts_sort", kind="mergesort").reset_index(drop=True)
+
     # Build clean gap-free, loop-free, monitor-to-destination unique paths
     records = []
     seen_seqs = set()
     all_ips = set()
     reject_counts = Counter()
     for row in df.itertuples(index=False):
+        if pd.isna(row.hop_count_reported):
+            reject_counts["hop_count_nan"] += 1
+            continue
         ips = str(row.path_ips).split()
-        nums = [int(x) for x in str(row.hop_numbers).split(",") if x.strip().isdigit()]
-        if len(ips) != len(nums) or len(ips) != int(row.hop_count_reported):
+        nums = [int(x) for x in re.findall(r"\d+", str(row.hop_numbers))]
+        rep_cnt = int(row.hop_count_reported)
+        if not ips or len(ips) != len(nums):
             reject_counts["hop_parse_or_gap"] += 1
             continue
-        if nums != list(range(1, len(nums) + 1)):
+        dst_ip = str(row.destination_ip)
+        dst_hop = int(row.destination_hop_number) if not pd.isna(row.destination_hop_number) else None
+        if ips[-1] != dst_ip:
+            if dst_hop is not None and dst_hop == len(nums) + 1 and len(nums) + 1 == rep_cnt:
+                ips.append(dst_ip)
+                nums.append(dst_hop)
+            else:
+                reject_counts["destination_not_at_end"] += 1
+                continue
+        if len(ips) != rep_cnt or nums != list(range(1, len(nums) + 1)):
             reject_counts["unresponsive_hop_gap"] += 1
-            continue
-        if not ips or ips[-1] != str(row.destination_ip):
-            reject_counts["destination_not_at_end"] += 1
             continue
         src_ip = str(row.source_ip)
         hops = ([src_ip] + ips) if src_ip != ips[0] else ips
@@ -387,6 +404,21 @@ def main():
     ev_df = pd.DataFrame(all_event_rows)
     stat_df = pd.DataFrame(graph_stat_rows)
 
+    # Measure cross-split node/edge Jaccard overlap across graphs
+    node_sets = {gid: set(node_df.loc[node_df["graph_id"] == gid, "node_id"]) for gid in GRAPH_IDS}
+    edge_sets = {gid: set(edge_df.loc[edge_df["graph_id"] == gid, "edge_id"]) for gid in GRAPH_IDS}
+    max_n_jac, max_e_jac = [], []
+    for gid in GRAPH_IDS:
+        sp_g = SPLIT_MAP[gid]
+        other = [g2 for g2 in GRAPH_IDS if SPLIT_MAP[g2] != sp_g]
+        nj = max((len(node_sets[gid] & node_sets[g2]) / max(1, len(node_sets[gid] | node_sets[g2])) for g2 in other), default=0.0)
+        ej = max((len(edge_sets[gid] & edge_sets[g2]) / max(1, len(edge_sets[gid] | edge_sets[g2])) for g2 in other), default=0.0)
+        max_n_jac.append(round(nj, 4))
+        max_e_jac.append(round(ej, 4))
+    stat_df["max_node_jaccard_other_split"] = max_n_jac
+    stat_df["max_edge_jaccard_other_split"] = max_e_jac
+    print(f"Cross-split overlap: max_node_jaccard={max(max_n_jac):.4f}, max_edge_jaccard={max(max_e_jac):.4f}")
+
     node_df.to_csv(OUT_DIR / "node_features.csv", index=False)
     edge_df.to_csv(OUT_DIR / "edge_features.csv", index=False)
     path_df.to_csv(OUT_DIR / "paths_all.csv", index=False)
@@ -401,9 +433,11 @@ def main():
     pd.DataFrame(A_row_meta).to_csv(OUT_DIR / "tomography" / "A_rows.csv", index=False)
     pd.DataFrame(A_col_meta).to_csv(OUT_DIR / "tomography" / "A_cols.csv", index=False)
 
-    # Train-only normalization
+    # Train-only normalization (applying log1p on LOG_COLUMNS to match deepnt_plus/data.py)
     train_gids = [g for g, s in SPLIT_MAP.items() if s == "train"]
-    train_nodes = node_df[node_df["graph_id"].isin(train_gids)]
+    train_nodes = node_df[node_df["graph_id"].isin(train_gids)].copy()
+    for c in LOG_COLUMNS:
+        train_nodes[c] = np.log1p(train_nodes[c].astype(float).clip(lower=0))
     train_gt = gt_df[gt_df["graph_id"].isin(train_gids) & (gt_df["observed"] == 1) & (gt_df["quality_flag"] == "ok")]
     log_rtt = np.log1p(train_gt["rtt_ms"].to_numpy(dtype=float))
 
