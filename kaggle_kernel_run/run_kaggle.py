@@ -50,8 +50,9 @@ print(f"✅ Authentic Suite Root: {found_root}")
 sys.path.insert(0, str(found_root))
 
 from deepnt_plus import data, layers
-from deepnt_plus.metrics import fit_sigma_scale
+from deepnt_plus.metrics import fit_sigma_scale, calibration_metrics
 from deepnt_plus.model import DeepNTPlus, ModelConfig
+from deepnt_plus.train import enable_mc_dropout
 from deepnt_plus.tgn import TemporalBranch
 
 # 2. Authentic Graph Loader (Unified directly from deepnt_plus.data)
@@ -235,10 +236,10 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
 
         def _block_sigma(g, c_b, t_b, out_det, mc=0):
-            if out_det['logvar'] is None and mc <= 0:
+            if out_det['logvar'] is None or model.var_head is None:
                 return None
             if mc > 0 and model.var_head is not None:
-                model.train()
+                enable_mc_dropout(model)
                 passes = [model(g, c_b, t_b, g.y[c_b]) for _ in range(mc)]
                 model.eval()
                 var_epi = torch.stack([p['mu_z'] for p in passes]).var(0)
@@ -398,18 +399,18 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
             r2 = float(1.0 - np.sum(abs_err**2) / (ss_tot if ss_tot > 0 else 1.0))
             mdape = float(np.median(rel_err) * 100)
 
-            cov90, ece = np.nan, np.nan
+            cov90, ece, nll, mpiw90 = np.nan, np.nan, np.nan, np.nan
             if s_sigmas:
-                z = np.log1p(y_t)
                 mu = np.log1p(np.clip(y_p, 0, None))
-                sd = np.array(s_sigmas)
-                b = sd / np.sqrt(2.0)
-                # Consistent Laplace interval coverage
-                cov90 = float(np.mean(np.abs(z - mu) <= -b * np.log(0.10)))
-                ece = float(np.mean([abs(np.mean(np.abs(z - mu) <= -b * np.log(1 - l)) - l) for l in [0.5, 0.8, 0.9, 0.95]]))
+                cal = calibration_metrics(y_t, mu, np.array(s_sigmas), dist='laplace')
+                cov90 = cal['coverage_90']
+                ece = cal['ECE_reg']
+                nll = cal['NLL']
+                mpiw90 = cal['MPIW_90_ms']
 
             seed_metrics.append({
-                'MAE': mae, 'RMSE': rmse, 'R2': r2, 'MdAPE': mdape, 'Cov90': cov90, 'ECE': ece,
+                'MAE': mae, 'RMSE': rmse, 'R2': r2, 'MdAPE': mdape,
+                'Cov90': cov90, 'ECE': ece, 'NLL': nll, 'MPIW_90_ms': mpiw90,
                 'Disjoint_MAE': float(np.mean(s_disjoint_err)) if s_disjoint_err else np.nan,
                 'Unfiltered_MAE': float(np.mean(s_unfilt_err)) if s_unfilt_err else mae,
             })
@@ -427,6 +428,8 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
         'MdAPE_mean': df_m['MdAPE'].mean(),
         'Cov90_mean': df_m['Cov90'].mean(),
         'ECE_mean': df_m['ECE'].mean(),
+        'NLL_mean': df_m['NLL'].mean(),
+        'MPIW_90_ms_mean': df_m['MPIW_90_ms'].mean(),
         'trues': final_trues, 'preds': final_preds, 'sigmas': final_sigmas,
         'val_trues': val_trues_ref,
         'val_preds': np.mean(all_val_preds, axis=0) if all_val_preds else None,

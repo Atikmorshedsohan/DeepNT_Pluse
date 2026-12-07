@@ -14,6 +14,7 @@ from dataclasses import dataclass, asdict
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 from .metrics import regression_metrics, calibration_metrics
@@ -121,6 +122,15 @@ def compute_loss(model, g, ctx, tgt, cfg):
     return loss
 
 
+def enable_mc_dropout(model):
+    """Keep model in eval() mode (disabling training-time prefix masking/augmentations)
+    while activating only nn.Dropout layers for genuine MC-Dropout epistemic sampling."""
+    model.eval()
+    for m in model.modules():
+        if isinstance(m, nn.Dropout):
+            m.train()
+
+
 def predict_frame(model, g, cfg, ctx=None, tgt=None, mc=0):
     """Predictions for the hidden paths of one graph (or an explicit ctx/tgt pair)."""
     if ctx is None:
@@ -139,7 +149,7 @@ def predict_frame(model, g, cfg, ctx=None, tgt=None, mc=0):
             else:
                 var_alea = torch.full((t_idx.numel(),), float('nan'))
             if mc > 0:
-                model.train()
+                enable_mc_dropout(model)
                 passes = [model(g, c_idx, t_idx, g.y[c_idx]) for _ in range(mc)]
                 model.eval()
                 var_epi = torch.stack([p['mu_z'] for p in passes]).var(0)

@@ -33,7 +33,8 @@ class ModelConfig:
     temporal: bool = False           # TGN memory + GRU + Transformer over the measurement history (causal only)
     use_prefix: bool = False         # destination/tail /32 prefix embeddings (train-vocab + UNK)
     use_geo: bool = False            # GeoLite2 path-level features (country + great-circle dist; off by default)
-    uncertainty: bool = True         # heteroscedastic Gaussian head
+    uncertainty: bool = True         # heteroscedastic uncertainty head
+    struct_uncertainty: bool = True  # feed structural uncertainty features (unseen_e, unseen_n, hops, rel_err, n_ctx) to var_head
     has_loss: bool = False           # packet-loss head (only trained where labels exist)
     history_k: int = 8
     mem_dim: int = 32
@@ -127,7 +128,8 @@ class DeepNTPlus(nn.Module):
         self.alpha_raw = nn.Parameter(torch.tensor(math.log(math.e ** 10 - 1)))          # ridge strength, starts at 10
         self.gate = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 1))
         nn.init.constant_(self.gate[-1].bias, -2.0)                                      # anchor on convex estimate (residual form)
-        self.var_head = nn.Sequential(nn.Linear(2 * d + 1, d), nn.ReLU(), nn.Linear(d, 1)) if cfg.uncertainty else None
+        var_in_dim = 2 * d + (6 if getattr(cfg, 'struct_uncertainty', True) else 1)
+        self.var_head = nn.Sequential(nn.Linear(var_in_dim, d), nn.ReLU(), nn.Linear(d, 1)) if cfg.uncertainty else None
         self.loss_head = nn.Sequential(nn.Linear(2 * d, d), nn.ReLU(), nn.Linear(d, 1)) if cfg.has_loss else None
 
     def z_of(self, y_ms):
@@ -196,6 +198,8 @@ class DeepNTPlus(nn.Module):
         y_g = torch.expm1((base + self.log_rtt_std * self.res_head(torch.cat([Zt, c], -1)).squeeze(-1)).clamp(max=12.0))
 
         cov_p = ((A[tgt] * (cov_e > 0).float()).sum(1) / g.hops[tgt]) if n_ctx else torch.zeros(n_t, device=dev)
+        unseen_n = ((cnt[g.node_pad[tgt]] == 0) & g.node_mask[tgt]).float().sum(1)
+        rel_err = torch.zeros(n_t, device=dev)
         lam = torch.zeros(n_t, device=dev)
         y_c = y_g
         if cfg.convex and cfg.tomography and n_ctx:
@@ -218,11 +222,11 @@ class DeepNTPlus(nn.Module):
                 )
                 y_c = torch.cat([A[tgt], torch.ones(n_t, 1, device=dev)], 1) @ x_ref
             rel = (resid.abs() / y_ctx.clamp(min=1)).mean()
-            unseen_n = ((cnt[g.node_pad[tgt]] == 0) & g.node_mask[tgt]).float().sum(1)
+            rel_err = rel.expand(n_t)
             gate_in = torch.stack([
                 cov_p,
                 torch.full((n_t,), math.log1p(n_ctx) / 5, device=dev),
-                rel.expand(n_t),
+                rel_err,
                 torch.log1p(g.hops[tgt]) / 4.0,
                 torch.log1p(unseen_e) / 4.0,
                 torch.log1p(unseen_n) / 4.0,
@@ -242,7 +246,19 @@ class DeepNTPlus(nn.Module):
                'cov': cov_p, 'y_add_ctx': (A[ctx] @ x_e + b) if n_ctx else torch.zeros(0, device=dev), 'logvar': None,
                'loss_logit': None}
         if self.var_head is not None:
-            out['logvar'] = self.var_head(torch.cat([Zt, c, cov_p.unsqueeze(-1)], -1)).squeeze(-1).clamp(-6, 3)
+            if getattr(cfg, 'struct_uncertainty', True):
+                v_feat = torch.stack([
+                    cov_p,
+                    torch.full((n_t,), math.log1p(n_ctx) / 5, device=dev),
+                    rel_err,
+                    torch.log1p(g.hops[tgt]) / 4.0,
+                    torch.log1p(unseen_e) / 4.0,
+                    torch.log1p(unseen_n) / 4.0,
+                ], -1)
+                v_in = torch.cat([Zt, c, v_feat], -1)
+            else:
+                v_in = torch.cat([Zt, c, cov_p.unsqueeze(-1)], -1)
+            out['logvar'] = self.var_head(v_in).squeeze(-1).clamp(-6, 3)
         if self.loss_head is not None:
             out['loss_logit'] = self.loss_head(torch.cat([Zt, c], -1)).squeeze(-1)
         return out
