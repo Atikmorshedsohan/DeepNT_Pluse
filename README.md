@@ -29,7 +29,7 @@ time. Hidden RTT is strictly used only for training loss and evaluation.
 | Dataset | Graphs (`Train / Val / Test`) | Total Nodes (`Train`) | Edges | Paths (`Train / Ok`) | Monitors | Timestamps |
 |---|---|---:|---:|---:|---:|---|
 | **IPv4 ITDK-Strict (`data/ipv4`)** | 10 (`6 / 2 / 2`) | **19,000** (`11,400`) | 31,191 | 1,326 (`596 obs / 730 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
-| **IPv4 Clean Gap-Free (`ipv4_11k_clean_10graphs`)** | 10 (`6 / 2 / 2`) | **52,459** (`31,503`) | 55,561 | **11,700** unique (`5,266 obs / 6,434 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
+| **IPv4 Clean Gap-Free (`ipv4_11k_clean_10graphs`)** | 10 (`6 / 2 / 2`) | **50,789** (`30,409`) | 53,704 | **11,653** unique (`5,247 obs / 6,406 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
 | **IPv6 (`data/ipv6`)** | 10 (`6 / 2 / 2`) | **41,256** (`27,251`; 26,798 uniq) | 57,223 | 90,000 (`54,000 train`; `87,993 ok`; **92.8% edge cov**) | 5 (`scq-es`, `prg-cz`, `cdg4-fr`, `san-us`, `iad-us`) | Real UTC (`has_real_timestamps=True`) |
 
 ## Kaggle Tesla T4 GPU Benchmark Results (Version 19, Zero-Leakage)

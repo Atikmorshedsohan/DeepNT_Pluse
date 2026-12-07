@@ -2,14 +2,17 @@ r"""
 Build a Clean, Gap-Free, Loop-Free 10-Graph IPv4 Dataset from
 C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\real_rtt\caida_real_rtt_supervised.csv.
 
-Note: Uses IP-level router nodes and edges directly from traceroute hops (without ITDK
-alias resolution or ITDK link verification); schema-compatible with deepnt_plus/data.py.
+Uses CAIDA ITDK router alias resolution (midar-iff-snmp.ifaces) and router-level
+geolocation (midar-iff-snmp.nodes.geo, with GeoLite2 fallback for unmapped IPs),
+and matches the schema of deepnt_plus/data.py:
 - Rejects unresponsive_hop_gap / hop_parse_mismatch (contiguous hop_numbers 1..K required)
 - Recovers destination_ip at end when destination_hop_number == len(nums) + 1; prepends source_ip
-- Rejects loop_in_path (no repeated IPs)
+- Resolves IPs to ITDK router nodes N<n> via midar-iff-snmp.ifaces (with IP fallback)
+- Rejects loop_in_path (no repeated nodes after router alias resolution)
 - Deduplicates identical routes deterministically by earliest start_time
 - QC thresholds: 0.05 <= rtt_ms <= 1000.0 ('ok'), else 'rtt_outlier_low' / 'rtt_outlier_high'
-- interface_count = 1 (IP-level node), path_count_all = all-path count, geo_distance_km = NaN if unavailable
+- interface_count = real ITDK interface count (1 for unmapped IPs), path_count_all = all-path count
+- geo_distance_km = Haversine from ITDK nodes.geo (or GeoLite2 fallback), NaN if unavailable
 - Measures cross-split node/edge Jaccard overlap and fits train-only normalization with LOG_COLUMNS
 """
 
@@ -26,6 +29,8 @@ import pandas as pd
 import scipy.sparse as sp
 
 RAW_RTT_CSV = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\real_rtt\caida_real_rtt_supervised.csv")
+ITDK_IFACES = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DataSet\ipv4\midar-iff-snmp.ifaces")
+ITDK_NODES_GEO = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DataSet\ipv4\midar-iff-snmp.nodes.geo")
 GEOLITE_MMDB = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DataSet\GeoLite2-City.mmdb")
 OUT_DIR = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\reconstructed_dataset\ipv4_11k_clean_10graphs")
 
@@ -68,6 +73,68 @@ def haversine_km(lat1, lon1, lat2, lon2):
     dlon = c2 - c1
     a = math.sin(dlat / 2.0) ** 2 + math.cos(r1) * math.cos(r2) * math.sin(dlon / 2.0) ** 2
     return EARTH_RADIUS_KM * 2.0 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def load_itdk_ifaces_and_geo(target_ips):
+    """Map target_ips -> ITDK router node N<n>, count real ITDK interfaces, and load nodes.geo."""
+    ip_to_node = {}
+    node_iface_counts = Counter()
+    node_coords = {}
+    if not ITDK_IFACES.exists():
+        return ip_to_node, node_iface_counts, node_coords
+
+    print(f"Scanning {ITDK_IFACES.name} for {len(target_ips):,} IPs ...")
+    with open(ITDK_IFACES, "r", errors="ignore") as f:
+        for line in f:
+            if not line or line[0] == "#":
+                continue
+            p1 = line.find(" ")
+            if p1 <= 0:
+                continue
+            ip = line[:p1]
+            if ip in target_ips:
+                p2 = line.find(" ", p1 + 1)
+                nid = line[p1 + 1 : p2] if p2 > 0 else line[p1 + 1 :].strip()
+                ip_to_node[ip] = nid
+
+    matched_nodes = set(ip_to_node.values())
+    print(f"ITDK resolved {len(ip_to_node):,} / {len(target_ips):,} IPs -> {len(matched_nodes):,} router nodes")
+
+    if matched_nodes:
+        print(f"Counting real ITDK interfaces across {ITDK_IFACES.name} ...")
+        with open(ITDK_IFACES, "r", errors="ignore") as f:
+            for line in f:
+                if not line or line[0] == "#":
+                    continue
+                p1 = line.find(" ")
+                if p1 <= 0:
+                    continue
+                p2 = line.find(" ", p1 + 1)
+                nid = line[p1 + 1 : p2] if p2 > 0 else line[p1 + 1 :].strip()
+                if nid in matched_nodes:
+                    node_iface_counts[nid] += 1
+
+    if ITDK_NODES_GEO.exists() and matched_nodes:
+        with open(ITDK_NODES_GEO, "r", errors="ignore") as f:
+            for line in f:
+                if not line.startswith("node.geo "):
+                    continue
+                colon = line.find(":")
+                if colon <= 9:
+                    continue
+                nid = line[9:colon]
+                if nid not in matched_nodes:
+                    continue
+                parts = line[colon + 1 :].split("\t")
+                if len(parts) >= 7:
+                    try:
+                        lat, lon = float(parts[5]), float(parts[6])
+                        if not (math.isnan(lat) or math.isnan(lon)):
+                            node_coords[nid] = (lat, lon)
+                    except ValueError:
+                        continue
+        print(f"ITDK nodes.geo resolved {len(node_coords):,} / {len(matched_nodes):,} router nodes")
+    return ip_to_node, node_iface_counts, node_coords
 
 
 def load_geo_lookup(ips):
@@ -174,9 +241,39 @@ def main():
     print(f"Rejection funnel: {dict(reject_counts)}")
     print(f"Clean gap-free/loop-free unique paths: {n_paths:,} | Unique IPs: {len(all_ips):,}")
 
-    # GeoLite2 lookup (optional, falls back gracefully if geoip2 not installed)
-    ip_coords = load_geo_lookup(all_ips)
-    print(f"GeoLite2 coordinates resolved for {len(ip_coords):,} / {len(all_ips):,} IPs")
+    # Map IPs to ITDK router nodes (midar-iff-snmp.ifaces) + load ITDK nodes.geo + GeoLite2 fallback
+    ip_to_node, node_iface_counts, node_coords = load_itdk_ifaces_and_geo(all_ips)
+    unmapped_ips = [ip for ip in all_ips if ip not in ip_to_node or ip_to_node[ip] not in node_coords]
+    ip_coords = load_geo_lookup(unmapped_ips)
+    print(f"GeoLite2 fallback resolved {len(ip_coords):,} / {len(unmapped_ips):,} unmapped IPs")
+
+    # Apply router alias resolution and re-check for router-level loops & duplicate router paths
+    resolved_records = []
+    seen_router_seqs = set()
+    router_rejects = Counter()
+    for r in records:
+        mapped_hops = [ip_to_node.get(ip, ip) for ip in r["hops"]]
+        if len(set(mapped_hops)) != len(mapped_hops):
+            router_rejects["router_loop_after_alias"] += 1
+            continue
+        rkey = tuple(mapped_hops)
+        if rkey in seen_router_seqs:
+            router_rejects["duplicate_router_path"] += 1
+            continue
+        seen_router_seqs.add(rkey)
+        r_new = dict(r)
+        r_new["hops"] = mapped_hops
+        resolved_records.append(r_new)
+    if router_rejects:
+        print(f"Post-alias router filtering: {dict(router_rejects)}")
+    records = resolved_records
+    n_paths = len(records)
+    print(f"Final clean unique paths (after ITDK alias resolution): {n_paths:,}")
+
+    def get_coord(nid):
+        if nid in node_coords:
+            return node_coords[nid]
+        return ip_coords.get(nid)
 
     # Stratify paths across 10 graphs by monitor so all monitors appear in all 10 graphs
     rng = np.random.default_rng(SEED)
@@ -286,7 +383,7 @@ def main():
             all_node_rows.append({
                 "graph_id": gid,
                 "node_id": nid,
-                "interface_count": 1,
+                "interface_count": int(node_iface_counts.get(nid, 1)),
                 "degree": deg,
                 "norm_degree": float(deg / max(1, N - 1)),
                 "clustering_coeff": float(clust_dict[nid]),
@@ -297,8 +394,8 @@ def main():
             })
 
         for (a, b, eid) in edges_sorted:
-            c1 = ip_coords.get(a)
-            c2 = ip_coords.get(b)
+            c1 = get_coord(a)
+            c2 = get_coord(b)
             dist_km = haversine_km(c1[0], c1[1], c2[0], c2[1]) if (c1 and c2) else float("nan")
             all_edge_rows.append({
                 "graph_id": gid,
