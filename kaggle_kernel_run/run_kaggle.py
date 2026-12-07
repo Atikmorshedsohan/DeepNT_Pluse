@@ -149,10 +149,13 @@ def evaluate_convex(graphs, alphas=(0.1, 1.0, 10.0, 100.0, 1000.0), causal=False
 
     y_t, y_p = np.array(trues), np.array(preds)
     abs_err = np.abs(y_t - y_p)
+    mse = float(np.mean(abs_err**2))
     ss_tot = np.sum((y_t - np.mean(y_t))**2)
     return {
         'MAE': float(np.mean(abs_err)),
-        'RMSE': float(np.sqrt(np.mean(abs_err**2))),
+        'MSE': mse,
+        'RMSE': float(np.sqrt(mse)),
+        'MAPE': float(np.mean(abs_err / np.maximum(np.abs(y_t), 1e-5)) * 100),
         'R2': float(1.0 - np.sum(abs_err**2) / (ss_tot if ss_tot > 0 else 1.0)),
         'MdAPE': float(np.median(abs_err / np.maximum(y_t, 1e-5)) * 100),
         'best_alpha': best_alpha,
@@ -168,10 +171,20 @@ def evaluate_simple_baselines(graphs):
 
     ss_tot = np.sum((test_y - np.mean(test_y))**2)
 
+    def _reg_stats(y_true, y_pred):
+        e = np.abs(y_true - y_pred)
+        mse_v = float(np.mean(e ** 2))
+        return {
+            'MAE': float(np.mean(e)),
+            'MSE': mse_v,
+            'RMSE': float(np.sqrt(mse_v)),
+            'MAPE': float(np.mean(e / np.maximum(np.abs(y_true), 1e-5)) * 100),
+            'R2': float(1.0 - np.sum(e ** 2) / ss_tot) if ss_tot > 0 else float('nan'),
+        }
+
     # 1. Median (global train) & Graph context median (per-graph observed)
     med = float(np.median(train_y))
-    mae_med = float(np.mean(np.abs(test_y - med)))
-    r2_med = float(1.0 - np.sum((test_y - med)**2) / ss_tot)
+    res_med = _reg_stats(test_y, np.full_like(test_y, med))
 
     g_med_preds = []
     for g in graphs.values():
@@ -182,20 +195,19 @@ def evaluate_simple_baselines(graphs):
         gm = float(np.median(g.y[ctx_m].cpu().numpy())) if ctx_m.any() else med
         g_med_preds.append(np.full(int(tgt_m.sum()), gm))
     g_med_arr = np.concatenate(g_med_preds) if g_med_preds else np.array([])
-    mae_gmed = float(np.mean(np.abs(test_y - g_med_arr))) if len(g_med_arr) else mae_med
-    r2_gmed = float(1.0 - np.sum((test_y - g_med_arr)**2) / ss_tot) if len(g_med_arr) else r2_med
+    res_gmed = _reg_stats(test_y, g_med_arr) if len(g_med_arr) else res_med
 
     # 2. Hop-count regression with INTERCEPT (y = w1 * hops + w0)
     X_train_hop = np.stack([train_hops, np.ones_like(train_hops)], axis=1)
     params, _, _, _ = np.linalg.lstsq(X_train_hop, train_y, rcond=None)
     pred_hop = np.clip(test_hops * params[0] + params[1], 0, None)
-    mae_hop = float(np.mean(np.abs(test_y - pred_hop)))
-    r2_hop = float(1.0 - np.sum((test_y - pred_hop)**2) / ss_tot)
+    res_hop = _reg_stats(test_y, pred_hop)
+    res_hop.update({'slope': float(params[0]), 'intercept': float(params[1])})
 
     return {
-        'Median': {'MAE': mae_med, 'R2': r2_med},
-        'Graph context median': {'MAE': mae_gmed, 'R2': r2_gmed},
-        'Hop-count (Linear w/ Intercept)': {'MAE': mae_hop, 'R2': r2_hop, 'slope': float(params[0]), 'intercept': float(params[1])}
+        'Median': res_med,
+        'Graph context median': res_gmed,
+        'Hop-count (Linear w/ Intercept)': res_hop,
     }
 
 # 6. Authentic Training & Evaluation Engine (with GPU Graph Caching & 5 Seeds)
@@ -394,7 +406,9 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
             abs_err = np.abs(y_t - y_p)
             rel_err = abs_err / np.maximum(y_t, 1e-5)
             mae = float(np.mean(abs_err))
-            rmse = float(np.sqrt(np.mean(abs_err**2)))
+            mse = float(np.mean(abs_err**2))
+            rmse = float(np.sqrt(mse))
+            mape = float(np.mean(rel_err) * 100)
             ss_tot = np.sum((y_t - np.mean(y_t))**2)
             r2 = float(1.0 - np.sum(abs_err**2) / (ss_tot if ss_tot > 0 else 1.0))
             mdape = float(np.median(rel_err) * 100)
@@ -409,7 +423,7 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
                 mpiw90 = cal['MPIW_90_ms']
 
             seed_metrics.append({
-                'MAE': mae, 'RMSE': rmse, 'R2': r2, 'MdAPE': mdape,
+                'MAE': mae, 'MSE': mse, 'RMSE': rmse, 'MAPE': mape, 'R2': r2, 'MdAPE': mdape,
                 'Cov90': cov90, 'ECE': ece, 'NLL': nll, 'MPIW_90_ms': mpiw90,
                 'Disjoint_MAE': float(np.mean(s_disjoint_err)) if s_disjoint_err else np.nan,
                 'Unfiltered_MAE': float(np.mean(s_unfilt_err)) if s_unfilt_err else mae,
@@ -423,7 +437,9 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
         'MAE_mean': df_m['MAE'].mean(), 'MAE_std': df_m['MAE'].std() if len(df_m) > 1 else 0.0,
         'Disjoint_MAE_mean': df_m['Disjoint_MAE'].mean(),
         'Unfiltered_MAE_mean': df_m['Unfiltered_MAE'].mean(),
+        'MSE_mean': df_m['MSE'].mean(), 'MSE_std': df_m['MSE'].std() if len(df_m) > 1 else 0.0,
         'RMSE_mean': df_m['RMSE'].mean(), 'RMSE_std': df_m['RMSE'].std() if len(df_m) > 1 else 0.0,
+        'MAPE_mean': df_m['MAPE'].mean(), 'MAPE_std': df_m['MAPE'].std() if len(df_m) > 1 else 0.0,
         'R2_mean': df_m['R2'].mean(), 'R2_std': df_m['R2'].std() if len(df_m) > 1 else 0.0,
         'MdAPE_mean': df_m['MdAPE'].mean(),
         'Cov90_mean': df_m['Cov90'].mean(),
@@ -473,26 +489,29 @@ def main():
         # 1. Non-Graph Baselines
         simples = evaluate_simple_baselines(graphs)
         for s_name, s_res in simples.items():
-            print(f"  [{s_name:32s}] MAE: {s_res['MAE']:.2f} ms | R2: {s_res['R2']*100:.1f}%")
+            print(f"  [{s_name:32s}] MAE: {s_res['MAE']:.2f} ms | RMSE: {s_res['RMSE']:.2f} ms | MSE: {s_res['MSE']:.1f} ms² | MAPE: {s_res['MAPE']:.1f}% | R2: {s_res['R2']*100:.1f}%")
             summary_rows.append({
                 'Dataset': name, 'Model': s_name, 'Family': 'Non-Graph',
-                'MAE': s_res['MAE'], 'MAE_std': 0.0, 'R2': s_res['R2']*100, 'Cov90': np.nan, 'ECE': np.nan
+                'MAE': s_res['MAE'], 'MAE_std': 0.0, 'RMSE': s_res['RMSE'], 'MSE': s_res['MSE'],
+                'MAPE': s_res['MAPE'], 'R2': s_res['R2']*100, 'Cov90': np.nan, 'ECE': np.nan
             })
 
         # 2. Fair Classical Convex Tomography (Validation-Tuned Ridge with Warm Start)
         anchor_mode = 'edge'
         conv_res = evaluate_convex(graphs, causal=False, anchor=anchor_mode)
-        print(f"  [{'Convex Tomography (Tuned Ridge)':32s}] MAE: {conv_res['MAE']:.2f} ms | R2: {conv_res['R2']*100:.1f}% | (alpha={conv_res['best_alpha']})")
+        print(f"  [{'Convex Tomography (Tuned Ridge)':32s}] MAE: {conv_res['MAE']:.2f} ms | RMSE: {conv_res['RMSE']:.2f} ms | MSE: {conv_res['MSE']:.1f} ms² | MAPE: {conv_res['MAPE']:.1f}% | R2: {conv_res['R2']*100:.1f}% | (alpha={conv_res['best_alpha']})")
         summary_rows.append({
             'Dataset': name, 'Model': 'Convex Tomography (Tuned Ridge)', 'Family': 'Analytical Tomography',
-            'MAE': conv_res['MAE'], 'MAE_std': 0.0, 'R2': conv_res['R2']*100, 'Cov90': np.nan, 'ECE': np.nan
+            'MAE': conv_res['MAE'], 'MAE_std': 0.0, 'RMSE': conv_res['RMSE'], 'MSE': conv_res['MSE'],
+            'MAPE': conv_res['MAPE'], 'R2': conv_res['R2']*100, 'Cov90': np.nan, 'ECE': np.nan
         })
         if has_temporal:
             conv_causal_res = evaluate_convex(graphs, causal=True, anchor=anchor_mode)
-            print(f"  [{'Convex Tomography (Causal)':32s}] MAE: {conv_causal_res['MAE']:.2f} ms | R2: {conv_causal_res['R2']*100:.1f}% | (alpha={conv_causal_res['best_alpha']})")
+            print(f"  [{'Convex Tomography (Causal)':32s}] MAE: {conv_causal_res['MAE']:.2f} ms | RMSE: {conv_causal_res['RMSE']:.2f} ms | MSE: {conv_causal_res['MSE']:.1f} ms² | MAPE: {conv_causal_res['MAPE']:.1f}% | R2: {conv_causal_res['R2']*100:.1f}% | (alpha={conv_causal_res['best_alpha']})")
             summary_rows.append({
                 'Dataset': name, 'Model': 'Convex Tomography (Causal)', 'Family': 'Analytical Tomography (Causal)',
-                'MAE': conv_causal_res['MAE'], 'MAE_std': 0.0, 'R2': conv_causal_res['R2']*100, 'Cov90': np.nan, 'ECE': np.nan
+                'MAE': conv_causal_res['MAE'], 'MAE_std': 0.0, 'RMSE': conv_causal_res['RMSE'], 'MSE': conv_causal_res['MSE'],
+                'MAPE': conv_causal_res['MAPE'], 'R2': conv_causal_res['R2']*100, 'Cov90': np.nan, 'ECE': np.nan
             })
 
         # 3. Standard GNNs (GAT, GraphSAGE)
@@ -501,29 +520,32 @@ def main():
             t0 = time.time()
             res = train_and_eval_authentic(graphs_cached, norm, model_name=gnn_type, epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS)
             gnn_results[gnn_type] = res
-            print(f"  [{display:32s}] MAE: {res['MAE_mean']:.2f} ± {res['MAE_std']:.2f} ms | R2: {res['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
+            print(f"  [{display:32s}] MAE: {res['MAE_mean']:.2f} ± {res['MAE_std']:.2f} ms | RMSE: {res['RMSE_mean']:.2f} ms | MSE: {res['MSE_mean']:.1f} ms² | MAPE: {res['MAPE_mean']:.1f}% | R2: {res['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
             summary_rows.append({
                 'Dataset': name, 'Model': display, 'Family': 'Standard GNN',
-                'MAE': res['MAE_mean'], 'MAE_std': res['MAE_std'], 'R2': res['R2_mean']*100, 'Cov90': np.nan, 'ECE': np.nan
+                'MAE': res['MAE_mean'], 'MAE_std': res['MAE_std'], 'RMSE': res['RMSE_mean'], 'MSE': res['MSE_mean'],
+                'MAPE': res['MAPE_mean'], 'R2': res['R2_mean']*100, 'Cov90': np.nan, 'ECE': np.nan
             })
 
         # 4. DeepNT (Neural Tomo, No Convex) - Pure spatial neural tomography ablation
         t0 = time.time()
         res_noconv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Neural Tomo, No Convex)', epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS, anchor=anchor_mode)
-        print(f"  [{'DeepNT (Neural Tomo, No Convex)':32s}] MAE: {res_noconv['MAE_mean']:.2f} ± {res_noconv['MAE_std']:.2f} ms | R2: {res_noconv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
+        print(f"  [{'DeepNT (Neural Tomo, No Convex)':32s}] MAE: {res_noconv['MAE_mean']:.2f} ± {res_noconv['MAE_std']:.2f} ms | RMSE: {res_noconv['RMSE_mean']:.2f} ms | MSE: {res_noconv['MSE_mean']:.1f} ms² | MAPE: {res_noconv['MAPE_mean']:.1f}% | R2: {res_noconv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
         summary_rows.append({
             'Dataset': name, 'Model': 'DeepNT (Neural Tomo, No Convex)', 'Family': 'Neural Tomography',
-            'MAE': res_noconv['MAE_mean'], 'MAE_std': res_noconv['MAE_std'], 'R2': res_noconv['R2_mean']*100,
+            'MAE': res_noconv['MAE_mean'], 'MAE_std': res_noconv['MAE_std'], 'RMSE': res_noconv['RMSE_mean'], 'MSE': res_noconv['MSE_mean'],
+            'MAPE': res_noconv['MAPE_mean'], 'R2': res_noconv['R2_mean']*100,
             'Cov90': res_noconv['Cov90_mean']*100, 'ECE': res_noconv['ECE_mean']
         })
 
         # 5. DeepNT (Static + Convex Gate)
         t0 = time.time()
         res_static_conv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Static + Convex Gate)', epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS, anchor=anchor_mode)
-        print(f"  [{'DeepNT (Static + Convex Gate)':32s}] MAE: {res_static_conv['MAE_mean']:.2f} ± {res_static_conv['MAE_std']:.2f} ms | R2: {res_static_conv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
+        print(f"  [{'DeepNT (Static + Convex Gate)':32s}] MAE: {res_static_conv['MAE_mean']:.2f} ± {res_static_conv['MAE_std']:.2f} ms | RMSE: {res_static_conv['RMSE_mean']:.2f} ms | MSE: {res_static_conv['MSE_mean']:.1f} ms² | MAPE: {res_static_conv['MAPE_mean']:.1f}% | R2: {res_static_conv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
         summary_rows.append({
             'Dataset': name, 'Model': 'DeepNT (Static + Convex Gate)', 'Family': 'Hybrid Tomography',
-            'MAE': res_static_conv['MAE_mean'], 'MAE_std': res_static_conv['MAE_std'], 'R2': res_static_conv['R2_mean']*100,
+            'MAE': res_static_conv['MAE_mean'], 'MAE_std': res_static_conv['MAE_std'], 'RMSE': res_static_conv['RMSE_mean'], 'MSE': res_static_conv['MSE_mean'],
+            'MAPE': res_static_conv['MAPE_mean'], 'R2': res_static_conv['R2_mean']*100,
             'Cov90': res_static_conv['Cov90_mean']*100, 'ECE': res_static_conv['ECE_mean']
         })
 
@@ -531,10 +553,11 @@ def main():
         if has_temporal:
             t0 = time.time()
             res_full = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dynamic, Ours)', epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS, anchor=anchor_mode)
-            print(f"  [{'DeepNT+ (Full Dynamic, Ours)':32s}] MAE: {res_full['MAE_mean']:.2f} ± {res_full['MAE_std']:.2f} ms | R2: {res_full['R2_mean']*100:.1f}% | Cov90: {res_full['Cov90_mean']*100:.1f}% | ECE: {res_full['ECE_mean']:.3f} ({time.time()-t0:.1f}s) 🥇")
+            print(f"  [{'DeepNT+ (Full Dynamic, Ours)':32s}] MAE: {res_full['MAE_mean']:.2f} ± {res_full['MAE_std']:.2f} ms | RMSE: {res_full['RMSE_mean']:.2f} ms | MSE: {res_full['MSE_mean']:.1f} ms² | MAPE: {res_full['MAPE_mean']:.1f}% | R2: {res_full['R2_mean']*100:.1f}% | Cov90: {res_full['Cov90_mean']*100:.1f}% | ECE: {res_full['ECE_mean']:.3f} ({time.time()-t0:.1f}s) 🥇")
             summary_rows.append({
                 'Dataset': name, 'Model': 'DeepNT+ (Full Dynamic, Ours)', 'Family': 'Dynamic Hybrid Tomography',
-                'MAE': res_full['MAE_mean'], 'MAE_std': res_full['MAE_std'], 'R2': res_full['R2_mean']*100,
+                'MAE': res_full['MAE_mean'], 'MAE_std': res_full['MAE_std'], 'RMSE': res_full['RMSE_mean'], 'MSE': res_full['MSE_mean'],
+                'MAPE': res_full['MAPE_mean'], 'R2': res_full['R2_mean']*100,
                 'Cov90': res_full['Cov90_mean']*100, 'ECE': res_full['ECE_mean']
             })
             best_for_plots = res_full
@@ -566,13 +589,16 @@ def main():
             ens_true = np.array(best_for_plots['trues'])
             ens_abs = np.abs(ens_true - ens_pred)
             ens_mae = float(np.mean(ens_abs))
-            ens_rmse = float(np.sqrt(np.mean(ens_abs ** 2)))
+            ens_mse = float(np.mean(ens_abs ** 2))
+            ens_rmse = float(np.sqrt(ens_mse))
+            ens_mape = float(np.mean(ens_abs / np.maximum(np.abs(ens_true), 1e-5)) * 100)
             ss_tot_e = np.sum((ens_true - np.mean(ens_true)) ** 2)
             ens_r2 = float(1.0 - np.sum(ens_abs ** 2) / (ss_tot_e if ss_tot_e > 0 else 1.0))
-            print(f"  [{'Ensemble (SAGE+GAT+DeepNT+)':32s}] MAE: {ens_mae:.2f} ms | RMSE: {ens_rmse:.2f} ms | R2: {ens_r2*100:.1f}% | w={np.round(best_w, 3).tolist()}")
+            print(f"  [{'Ensemble (SAGE+GAT+DeepNT+)':32s}] MAE: {ens_mae:.2f} ms | RMSE: {ens_rmse:.2f} ms | MSE: {ens_mse:.1f} ms² | MAPE: {ens_mape:.1f}% | R2: {ens_r2*100:.1f}% | w={np.round(best_w, 3).tolist()}")
             summary_rows.append({
                 'Dataset': name, 'Model': 'Ensemble (SAGE+GAT+DeepNT+)', 'Family': 'Ensemble',
-                'MAE': ens_mae, 'MAE_std': 0.0, 'R2': ens_r2 * 100, 'Cov90': np.nan, 'ECE': np.nan
+                'MAE': ens_mae, 'MAE_std': 0.0, 'RMSE': ens_rmse, 'MSE': ens_mse, 'MAPE': ens_mape,
+                'R2': ens_r2 * 100, 'Cov90': np.nan, 'ECE': np.nan
             })
 
         scatter_records[name] = (best_for_plots['trues'], best_for_plots['preds'], conv_res['MAE'])
@@ -585,7 +611,7 @@ def main():
     print("\n" + "=" * 80)
     print("📊 100% AUTHENTIC MASTER BENCHMARK TABLE (LEAKAGE-FREE)")
     print("=" * 80)
-    print(df_sum[['Dataset', 'Model', 'MAE', 'MAE_std', 'R2', 'Cov90', 'ECE']].to_string(index=False))
+    print(df_sum[['Dataset', 'Model', 'MAE', 'MAE_std', 'RMSE', 'MSE', 'MAPE', 'R2', 'Cov90', 'ECE']].to_string(index=False))
     print("=" * 80)
 
     # 8. Visual Plots

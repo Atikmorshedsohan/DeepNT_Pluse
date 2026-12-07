@@ -13,7 +13,9 @@ def regression_metrics(y_true, y_pred):
     return {
         'n': int(len(y_true)),
         'MAE': float(np.mean(np.abs(err))),
+        'MSE': float(np.mean(err ** 2)),
         'RMSE': float(np.sqrt(np.mean(err ** 2))),
+        'MAPE': float(np.mean(np.abs(err) / np.maximum(np.abs(y_true), 1e-9)) * 100),
         'R2': float(1 - np.sum(err ** 2) / ss_tot) if ss_tot > 0 else float('nan'),
         'MedAE': float(np.median(np.abs(err))),
         'sMAPE': float(np.mean(2 * np.abs(err) / (np.abs(y_true) + np.abs(y_pred) + 1e-9)) * 100),
