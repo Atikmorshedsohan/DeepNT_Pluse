@@ -39,6 +39,7 @@ class TrainConfig:
     use_cosine_lr: bool = True
     eta_min: float = 1e-5
     residual_reg_weight: float = 0.02
+    gnn_aux_weight: float = 0.3              # Direct auxiliary loss on y_gnn to prevent gate gradient starvation
     episodes_per_graph: int = 8              # Multiple episodes per graph per epoch (solves gradient step deficiency)
     val_masks: int = 4                       # Multi-mask smoothed validation to stabilize checkpoint selection
 
@@ -91,10 +92,7 @@ def compute_loss(model, g, ctx, tgt, cfg):
         else:
             loss = (0.5 * (lv + (z - mu) ** 2 * torch.exp(-lv))).mean() + cfg.mse_weight * ((z - mu) ** 2).mean()
     else:
-        if use_laplace:
-            loss = torch.abs(z - mu).mean()
-        else:
-            loss = ((z - mu) ** 2).mean()
+        loss = torch.abs(z - mu).mean() if use_laplace else ((z - mu) ** 2).mean()
 
     if model.cfg.tomography and ctx.numel():
         if use_laplace:
@@ -110,6 +108,10 @@ def compute_loss(model, g, ctx, tgt, cfg):
     # Residual regularization penalty: keep neural refinement bounded
     if getattr(cfg, 'residual_reg_weight', 0.0) > 0 and 'y_convex' in out and 'y_hat' in out:
         loss = loss + cfg.residual_reg_weight * torch.abs(model.z_of(out['y_hat']) - model.z_of(out['y_convex'])).mean()
+
+    # Direct auxiliary supervision on the GNN branch (prevents gradient starvation when gate starts closed)
+    if getattr(cfg, 'gnn_aux_weight', 0.0) > 0 and model.cfg.tomography and 'y_gnn' in out:
+        loss = loss + cfg.gnn_aux_weight * torch.abs(model.z_of(out['y_gnn'].clamp(min=0)) - z).mean()
 
     if out['loss_logit'] is not None:
         lab = g.loss[tgt]

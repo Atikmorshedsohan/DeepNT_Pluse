@@ -27,6 +27,8 @@ class ModelConfig:
     context_features: bool = True    # observation encoder: node-level summary of the context measurements
     tomography: bool = True          # additive path model y = A x + b with GNN-predicted edge latents x >= 0
     convex: bool = True              # ridge refinement of x from the context paths + learned fusion gate
+    pgd_iters: int = 200             # PGD iterations for exact non-negative ridge refinement
+    use_post_residual: bool = True   # Post-fusion ResidualPredictionHead (y_hat = f(y_base, path_emb))
     anchor: str = 'edge'             # 'edge' (hop-proportional x0) | 'median' (median-anchored signed deviation)
     temporal: bool = False           # TGN memory + GRU + Transformer over the measurement history (causal only)
     use_prefix: bool = False         # destination/tail /32 prefix embeddings (train-vocab + UNK)
@@ -38,6 +40,54 @@ class ModelConfig:
 
     def to_dict(self):
         return asdict(self)
+
+
+def nonnegative_ridge_pgd(A, y, x0, alpha=0.1, iterations=200):
+    """Solve min_{x >= 0} 0.5 * ||A @ x - y||_2^2 + 0.5 * alpha * ||x - x0||_2^2 via PGD."""
+    with torch.no_grad():
+        v = torch.ones(A.shape[1], device=A.device, dtype=A.dtype)
+        v = v / v.norm().clamp(min=1e-8)
+        for _ in range(20):
+            v_new = A.T @ (A @ v)
+            v = v_new / v_new.norm().clamp(min=1e-8)
+        lam_max = (A @ v).pow(2).sum()
+        L = (lam_max * 1.02 + alpha).clamp(min=1e-8)
+    step_size = 1.0 / L
+
+    x = x0.clone().clamp(min=0.0)
+    use_gram = A.shape[1] <= 512
+    if use_gram:
+        AtA = A.T @ A
+        Aty = A.T @ y
+        for _ in range(iterations):
+            gradient = AtA @ x - Aty + alpha * (x - x0)
+            x = torch.clamp(x - step_size * gradient, min=0.0)
+    else:
+        for _ in range(iterations):
+            gradient = A.T @ (A @ x - y) + alpha * (x - x0)
+            x = torch.clamp(x - step_size * gradient, min=0.0)
+    return x
+
+
+class ResidualPredictionHead(nn.Module):
+    """Post-fusion residual correction head: predicts signed log-space correction delta
+    on top of base_prediction while guaranteeing non-negative RTT output via expm1."""
+
+    def __init__(self, hidden_dim):
+        super().__init__()
+        self.residual_net = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Dropout(0.2),
+            nn.Linear(hidden_dim, 1),
+        )
+        nn.init.zeros_(self.residual_net[-1].weight)
+        nn.init.zeros_(self.residual_net[-1].bias)
+
+    def forward(self, path_embedding, base_prediction):
+        residual = self.residual_net(path_embedding).squeeze(-1)
+        log_base = torch.log1p(base_prediction.clamp(min=0.0))
+        return torch.expm1((log_base + residual).clamp(min=0.0, max=12.0))
 
 
 class DeepNTPlus(nn.Module):
@@ -73,6 +123,7 @@ class DeepNTPlus(nn.Module):
         self.res_head = nn.Sequential(nn.Linear(2 * d, d), nn.ReLU(), nn.Linear(d, 1))
         nn.init.zeros_(self.res_head[-1].weight)
         nn.init.zeros_(self.res_head[-1].bias)
+        self.post_residual_head = ResidualPredictionHead(2 * d) if getattr(cfg, 'use_post_residual', True) else None
         self.alpha_raw = nn.Parameter(torch.tensor(math.log(math.e ** 10 - 1)))          # ridge strength, starts at 10
         self.gate = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 1))
         nn.init.constant_(self.gate[-1].bias, -2.0)                                      # anchor on convex estimate (residual form)
@@ -162,8 +213,9 @@ class DeepNTPlus(nn.Module):
                 scale = (ctx_rate / self.prior_edge_ms).clamp(0.2, 5.0)
                 x0 = torch.cat([x_e * scale, b.view(1)])
                 resid = y_ctx - Ac @ x0
-                K = Ac @ Ac.T + alpha * torch.eye(n_ctx, device=dev)
-                x_ref = (x0 + Ac.T @ torch.linalg.solve(K, resid)).clamp(min=0)                # min ||Ax-y||^2 + alpha ||x-x0||^2
+                x_ref = nonnegative_ridge_pgd(
+                    Ac, y_ctx, x0, alpha=alpha, iterations=getattr(cfg, 'pgd_iters', 200)
+                )
                 y_c = torch.cat([A[tgt], torch.ones(n_t, 1, device=dev)], 1) @ x_ref
             rel = (resid.abs() / y_ctx.clamp(min=1)).mean()
             unseen_n = ((cnt[g.node_pad[tgt]] == 0) & g.node_mask[tgt]).float().sum(1)
@@ -177,9 +229,14 @@ class DeepNTPlus(nn.Module):
             ], -1)
             g_res = torch.sigmoid(self.gate(gate_in).squeeze(-1))
             lam = 1.0 - g_res
-            y_hat = y_c + g_res * (y_g - y_c)
+            y_base = y_c + g_res * (y_g - y_c)
         else:
-            y_hat = y_g
+            y_base = y_g
+
+        if self.post_residual_head is not None:
+            y_hat = self.post_residual_head(torch.cat([Zt, c], -1), y_base)
+        else:
+            y_hat = y_base
 
         out = {'y_hat': y_hat, 'mu_z': self.z_of(y_hat.clamp(min=0)), 'y_gnn': y_g, 'y_convex': y_c, 'lam': lam,
                'cov': cov_p, 'y_add_ctx': (A[ctx] @ x_e + b) if n_ctx else torch.zeros(0, device=dev), 'logvar': None,

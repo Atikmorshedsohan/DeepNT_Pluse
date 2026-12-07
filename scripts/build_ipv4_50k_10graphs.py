@@ -1,0 +1,417 @@
+r"""
+Build a 10-Graph IPv4 Dataset with >50,000 Unique Paths (51,072 unique traceroutes)
+from C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\real_rtt\caida_real_rtt_supervised.csv.
+
+Matches the exact schema and 8 structural node features + edge features + real UTC timestamps
++ train-only normalization + CSR tomography matrices used by DeepNT+.
+"""
+
+import json
+import math
+import time
+from collections import Counter
+from pathlib import Path
+
+import networkx as nx
+import numpy as np
+import pandas as pd
+import scipy.sparse as sp
+
+RAW_RTT_CSV = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\real_rtt\caida_real_rtt_supervised.csv")
+GEOLITE_MMDB = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DataSet\GeoLite2-City.mmdb")
+OUT_DIR = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\reconstructed_dataset\ipv4_50k_10graphs")
+
+SEED = 2026
+OBSERVATION_RATE = 0.45
+EARTH_RADIUS_KM = 6371.0088
+
+SPLIT_MAP = {
+    "graph_01": "train",
+    "graph_02": "train",
+    "graph_03": "train",
+    "graph_04": "train",
+    "graph_05": "train",
+    "graph_06": "train",
+    "graph_07": "val",
+    "graph_08": "val",
+    "graph_09": "test",
+    "graph_10": "test",
+}
+GRAPH_IDS = sorted(SPLIT_MAP.keys())
+
+NODE_FEAT_COLS = [
+    "interface_count",
+    "degree",
+    "norm_degree",
+    "clustering_coeff",
+    "pagerank",
+    "closeness_centrality",
+    "betweenness_centrality",
+    "k_core",
+]
+
+
+def haversine_km(lat1, lon1, lat2, lon2):
+    if any(v is None or pd.isna(v) for v in (lat1, lon1, lat2, lon2)):
+        return float("nan")
+    r1, c1, r2, c2 = map(math.radians, (float(lat1), float(lon1), float(lat2), float(lon2)))
+    dlat = r2 - r1
+    dlon = c2 - c1
+    a = math.sin(dlat / 2.0) ** 2 + math.cos(r1) * math.cos(r2) * math.sin(dlon / 2.0) ** 2
+    return EARTH_RADIUS_KM * 2.0 * math.asin(min(1.0, math.sqrt(a)))
+
+
+def load_geo_lookup(ips):
+    coords = {}
+    if not GEOLITE_MMDB.exists():
+        return coords
+    try:
+        import geoip2.database
+        with geoip2.database.Reader(str(GEOLITE_MMDB)) as reader:
+            for ip in ips:
+                try:
+                    resp = reader.city(ip)
+                    if resp.location.latitude is not None and resp.location.longitude is not None:
+                        coords[ip] = (float(resp.location.latitude), float(resp.location.longitude))
+                except Exception:
+                    continue
+    except ImportError:
+        pass
+    return coords
+
+
+def main():
+    t0 = time.time()
+    print("=" * 80)
+    print("Building 10-Graph IPv4 Dataset (>50,000 Unique Paths)")
+    print("=" * 80)
+
+    df = pd.read_csv(RAW_RTT_CSV)
+    print(f"Loaded raw traceroutes: {len(df):,}")
+
+    # Filter valid RTT & build loop-free unique paths
+    df = df[df["destination_responded"].fillna(False) & (df["destination_rtt_ms"] > 0)].copy()
+    df["monitor_id"] = df["warts_file"].str.extract(r"^\.?([^.]+)\.")[0].fillna("unknown")
+
+    # Unit check: caida_real_rtt_supervised.csv stores microseconds (median ~35,000 -> ~35 ms)
+    raw_med = float(df["destination_rtt_ms"].median())
+    unit_scale = 1000.0 if raw_med > 1000.0 else 1.0
+    raw_unit = "microseconds" if unit_scale == 1000.0 else "ms"
+    df["rtt_ms"] = df["destination_rtt_ms"].astype(float) / unit_scale
+    print(f"RTT unit detected: {raw_unit} (raw median={raw_med:.1f} -> {df['rtt_ms'].median():.2f} ms)")
+
+    # Build deduplicated simple hop sequences
+    records = []
+    seen_seqs = set()
+    all_ips = set()
+    for row in df.itertuples(index=False):
+        hops = list(dict.fromkeys(str(row.path_ips).split()))
+        if len(hops) < 2:
+            continue
+        seq_key = tuple(hops)
+        if seq_key in seen_seqs:
+            continue
+        seen_seqs.add(seq_key)
+        all_ips.update(hops)
+        qflag = "rtt_outlier_high" if row.rtt_ms > 2000.0 else "ok"
+        records.append({
+            "raw_measurement_id": str(row.measurement_id),
+            "monitor_id": str(row.monitor_id),
+            "measurement_time": str(row.start_time),
+            "rtt_raw": float(row.destination_rtt_ms),
+            "rtt_ms": float(row.rtt_ms),
+            "quality_flag": qflag,
+            "hops": hops,
+        })
+
+    n_paths = len(records)
+    print(f"Unique valid paths extracted: {n_paths:,} | Unique IPs: {len(all_ips):,}")
+    assert n_paths > 50000, f"Expected >50,000 unique paths, got {n_paths}"
+
+    # GeoLite2 lookup (optional, falls back gracefully if geoip2 not installed)
+    ip_coords = load_geo_lookup(all_ips)
+    print(f"GeoLite2 coordinates resolved for {len(ip_coords):,} / {len(all_ips):,} IPs")
+
+    # Stratify paths across 10 graphs by monitor so all monitors appear in all 10 graphs
+    rng = np.random.default_rng(SEED)
+    by_mon = {}
+    for i, r in enumerate(records):
+        by_mon.setdefault(r["monitor_id"], []).append(i)
+    for mon, idxs in by_mon.items():
+        rng.shuffle(idxs)
+
+    graph_buckets = {gid: [] for gid in GRAPH_IDS}
+    cursor = 0
+    for mon in sorted(by_mon.keys()):
+        for idx in by_mon[mon]:
+            gid = GRAPH_IDS[cursor % len(GRAPH_IDS)]
+            graph_buckets[gid].append(idx)
+            cursor += 1
+
+    # Prepare output directories
+    for sub in ["", "graphs", "tgn", "tomography"]:
+        (OUT_DIR / sub).mkdir(parents=True, exist_ok=True)
+
+    all_node_rows = []
+    all_edge_rows = []
+    all_path_rows = []
+    all_gt_rows = []
+    all_event_rows = []
+    graph_stat_rows = []
+    A_blocks = []
+    A_row_meta = []
+    A_col_meta = []
+
+    global_path_idx = 0
+    global_event_idx = 0
+
+    for gid in GRAPH_IDS:
+        split = SPLIT_MAP[gid]
+        idxs = graph_buckets[gid]
+        # Sort within graph by measurement_time for clean temporal ordering
+        idxs.sort(key=lambda i: records[i]["measurement_time"])
+
+        # Deterministic 45% observation mask stratified by monitor
+        obs_flags = np.zeros(len(idxs), dtype=int)
+        mon_pos = {}
+        for pos, i in enumerate(idxs):
+            mon_pos.setdefault(records[i]["monitor_id"], []).append(pos)
+        for mon, plist in mon_pos.items():
+            plist_arr = np.array(plist)
+            rng.shuffle(plist_arr)
+            n_obs = max(1, int(round(OBSERVATION_RATE * len(plist_arr))))
+            obs_flags[plist_arr[:n_obs]] = 1
+
+        # Build graph topology for this graph
+        G = nx.Graph()
+        edge_obs_counts = Counter()
+        edge_all_counts = Counter()
+        graph_paths_meta = []
+
+        for pos, i in enumerate(idxs):
+            r = records[i]
+            hops = r["hops"]
+            is_obs = int(obs_flags[pos])
+            edges_in_path = []
+            for u, v in zip(hops[:-1], hops[1:]):
+                a, b = (u, v) if u <= v else (v, u)
+                eid = f"{a}--{b}"
+                G.add_edge(a, b, edge_id=eid)
+                edge_all_counts[(a, b, eid)] += 1
+                if is_obs:
+                    edge_obs_counts[(a, b, eid)] += 1
+                edges_in_path.append(eid)
+
+            pid = f"{gid}_p{pos:05d}"
+            graph_paths_meta.append((pid, r, hops, edges_in_path, is_obs))
+
+        nodes_sorted = sorted(G.nodes())
+        N = G.number_of_nodes()
+        edges_sorted = sorted(edge_all_counts.keys(), key=lambda x: x[2])
+        E = len(edges_sorted)
+        eid_to_col = {eid: c for c, (_, _, eid) in enumerate(edges_sorted)}
+
+        # Compute 8 structural node features
+        deg_dict = dict(G.degree())
+        clust_dict = nx.clustering(G)
+        pr_dict = nx.pagerank(G, max_iter=100)
+        # Fast landmark closeness centrality (exact on small graphs, 128-source BFS on large graphs)
+        if N <= 500:
+            close_dict = nx.closeness_centrality(G)
+        else:
+            landmarks = rng.choice(nodes_sorted, size=min(128, N), replace=False)
+            dist_sum = Counter()
+            reach_cnt = Counter()
+            for lm in landmarks:
+                for target, d_val in nx.single_source_shortest_path_length(G, lm).items():
+                    if d_val > 0:
+                        dist_sum[target] += d_val
+                        reach_cnt[target] += 1
+            close_dict = {
+                nid: (reach_cnt[nid] / dist_sum[nid]) * (reach_cnt[nid] / max(1, len(landmarks) - 1))
+                if dist_sum[nid] > 0 else 0.0
+                for nid in nodes_sorted
+            }
+        betw_dict = nx.betweenness_centrality(G, k=min(128, N), seed=SEED)
+        core_dict = nx.core_number(G)
+
+        for nid in nodes_sorted:
+            deg = int(deg_dict[nid])
+            all_node_rows.append({
+                "graph_id": gid,
+                "node_id": nid,
+                "interface_count": deg,
+                "degree": deg,
+                "norm_degree": float(deg / max(1, N - 1)),
+                "clustering_coeff": float(clust_dict[nid]),
+                "pagerank": float(pr_dict[nid]),
+                "closeness_centrality": float(close_dict[nid]),
+                "betweenness_centrality": float(betw_dict[nid]),
+                "k_core": int(core_dict[nid]),
+            })
+
+        for (a, b, eid) in edges_sorted:
+            c1 = ip_coords.get(a)
+            c2 = ip_coords.get(b)
+            dist_km = haversine_km(c1[0], c1[1], c2[0], c2[1]) if (c1 and c2) else 0.0
+            if pd.isna(dist_km):
+                dist_km = 0.0
+            all_edge_rows.append({
+                "graph_id": gid,
+                "edge_id": eid,
+                "src": a,
+                "dst": b,
+                "path_count_all": int(edge_obs_counts[(a, b, eid)]),  # observed-only count (leakage-free)
+                "geo_distance_km": float(dist_km),
+            })
+            A_col_meta.append({"graph_id": gid, "edge_id": eid})
+
+        # Build sparse CSR tomography matrix A_graph_XX.npz
+        row_ind, col_ind, data_vals = [], [], []
+        g_path_rows = []
+        for local_r, (pid, r, hops, edges_in_path, is_obs) in enumerate(graph_paths_meta):
+            for eid in edges_in_path:
+                row_ind.append(local_r)
+                col_ind.append(eid_to_col[eid])
+                data_vals.append(1.0)
+
+            p_row = {
+                "graph_id": gid,
+                "path_id": pid,
+                "split": split,
+                "source_node": hops[0],
+                "destination_node": hops[-1],
+                "path_nodes": "|".join(hops),
+                "path_edges": "|".join(edges_in_path),
+                "path_length": len(edges_in_path),
+                "measurement_time": r["measurement_time"],
+                "monitor_id": r["monitor_id"],
+                "measurement_method": "scamper_icmp_paris",
+                "observed": is_obs,
+                "raw_measurement_id": r["raw_measurement_id"],
+                "rtt_source": "destination_reply",
+                "quality_flag": r["quality_flag"],
+            }
+            all_path_rows.append(p_row)
+            g_path_rows.append(p_row)
+
+            all_gt_rows.append({
+                "path_id": pid,
+                "graph_id": gid,
+                "split": split,
+                "observed": is_obs,
+                "rtt_ms": r["rtt_ms"],
+                "rtt_raw": r["rtt_raw"],
+                "rtt_raw_unit": raw_unit,
+                "rtt_source": "destination_reply",
+                "quality_flag": r["quality_flag"],
+                "packet_loss": float("nan"),
+                "loss_flag": "unavailable",
+            })
+
+            if is_obs == 1 and r["quality_flag"] == "ok":
+                global_event_idx += 1
+                all_event_rows.append({
+                    "event_id": f"ev_{global_event_idx:06d}",
+                    "timestamp": r["measurement_time"],
+                    "source_node": hops[0],
+                    "destination_node": hops[-1],
+                    "event_type": "path_rtt",
+                    "value_rtt_ms": r["rtt_ms"],
+                    "provenance": "caida_ark_ipv4",
+                    "quality_flag": r["quality_flag"],
+                    "graph_id": gid,
+                    "path_id": pid,
+                })
+
+            A_row_meta.append({"global_row": global_path_idx, "graph_id": gid, "path_id": pid})
+            global_path_idx += 1
+
+        A_g = sp.csr_matrix((data_vals, (row_ind, col_ind)), shape=(len(graph_paths_meta), E), dtype=np.float32)
+        sp.save_npz(OUT_DIR / "tomography" / f"A_{gid}.npz", A_g)
+        A_blocks.append(A_g)
+        pd.DataFrame(g_path_rows).to_csv(OUT_DIR / "graphs" / f"{gid}.csv", index=False)
+
+        comps = list(nx.connected_components(G))
+        largest_c = max(len(c) for c in comps) if comps else 0
+        degs = [d for _, d in G.degree()]
+        graph_stat_rows.append({
+            "graph_id": gid,
+            "split": split,
+            "nodes": N,
+            "edges": E,
+            "density": float(nx.density(G)),
+            "components": len(comps),
+            "largest_component": largest_c,
+            "mean_degree": float(np.mean(degs)) if degs else 0.0,
+            "max_degree": int(max(degs)) if degs else 0,
+            "paths": len(graph_paths_meta),
+            "observed_paths": int(obs_flags.sum()),
+            "unobserved_paths": int(len(obs_flags) - obs_flags.sum()),
+            "monitors": ";".join(sorted(mon_pos.keys())),
+        })
+        print(f"  {gid} ({split:5s}) | nodes={N:5d} | edges={E:5d} | paths={len(graph_paths_meta):5d} | obs={int(obs_flags.sum()):4d}")
+
+    # Save unified tables & block-diagonal A_matrix.npz
+    node_df = pd.DataFrame(all_node_rows)
+    edge_df = pd.DataFrame(all_edge_rows)
+    path_df = pd.DataFrame(all_path_rows)
+    gt_df = pd.DataFrame(all_gt_rows)
+    ev_df = pd.DataFrame(all_event_rows)
+    stat_df = pd.DataFrame(graph_stat_rows)
+
+    node_df.to_csv(OUT_DIR / "node_features.csv", index=False)
+    edge_df.to_csv(OUT_DIR / "edge_features.csv", index=False)
+    path_df.to_csv(OUT_DIR / "paths_all.csv", index=False)
+    path_df[path_df["observed"] == 1].to_csv(OUT_DIR / "paths_observed.csv", index=False)
+    path_df[path_df["observed"] == 0].to_csv(OUT_DIR / "paths_unobserved.csv", index=False)
+    gt_df.to_csv(OUT_DIR / "path_ground_truth.csv", index=False)
+    ev_df.to_csv(OUT_DIR / "tgn" / "events.csv", index=False)
+    stat_df.to_csv(OUT_DIR / "graph_statistics.csv", index=False)
+
+    A_full = sp.block_diag(A_blocks, format="csr")
+    sp.save_npz(OUT_DIR / "tomography" / "A_matrix.npz", A_full)
+    pd.DataFrame(A_row_meta).to_csv(OUT_DIR / "tomography" / "A_rows.csv", index=False)
+    pd.DataFrame(A_col_meta).to_csv(OUT_DIR / "tomography" / "A_cols.csv", index=False)
+
+    # Train-only normalization
+    train_gids = [g for g, s in SPLIT_MAP.items() if s == "train"]
+    train_nodes = node_df[node_df["graph_id"].isin(train_gids)]
+    train_gt = gt_df[gt_df["graph_id"].isin(train_gids) & (gt_df["observed"] == 1) & (gt_df["quality_flag"] == "ok")]
+    log_rtt = np.log1p(train_gt["rtt_ms"].to_numpy(dtype=float))
+
+    norm = {
+        "fit_on": "train graphs only (graphs 1..6)",
+        "node_features": {
+            col: {
+                "mean": float(train_nodes[col].mean()),
+                "std": float(max(1e-8, train_nodes[col].std(ddof=0))),
+            }
+            for col in NODE_FEAT_COLS
+        },
+        "log1p_rtt_ms": {
+            "mean": float(log_rtt.mean()),
+            "std": float(max(1e-8, log_rtt.std(ddof=0))),
+        },
+    }
+    (OUT_DIR / "normalization.json").write_text(json.dumps(norm, indent=2))
+
+    cfg = {
+        "dataset": "IPv4 CAIDA Ark Traceroutes (10-Graph 51k Unique Paths)",
+        "num_graphs": len(GRAPH_IDS),
+        "graph_split": SPLIT_MAP,
+        "total_nodes": int(stat_df["nodes"].sum()),
+        "total_edges": int(stat_df["edges"].sum()),
+        "total_paths": int(stat_df["paths"].sum()),
+        "unique_paths": int(n_paths),
+        "has_real_timestamps": True,
+    }
+    (OUT_DIR / "config.json").write_text(json.dumps(cfg, indent=2))
+
+    print(f"\nDone in {time.time() - t0:.1f}s!")
+    print(f"Saved to: {OUT_DIR}")
+    print(f"Totals: graphs={len(GRAPH_IDS)} | nodes={cfg['total_nodes']:,} | edges={cfg['total_edges']:,} | unique paths={cfg['total_paths']:,}")
+
+
+if __name__ == "__main__":
+    main()

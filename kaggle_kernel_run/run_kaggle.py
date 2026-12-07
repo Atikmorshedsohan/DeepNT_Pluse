@@ -50,6 +50,7 @@ print(f"✅ Authentic Suite Root: {found_root}")
 sys.path.insert(0, str(found_root))
 
 from deepnt_plus import data, layers
+from deepnt_plus.metrics import fit_sigma_scale
 from deepnt_plus.model import DeepNTPlus, ModelConfig
 from deepnt_plus.tgn import TemporalBranch
 
@@ -198,11 +199,12 @@ def evaluate_simple_baselines(graphs):
 
 # 6. Authentic Training & Evaluation Engine (with GPU Graph Caching & 5 Seeds)
 def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dynamic, Ours)',
-                             epochs=40, seeds=[0, 1, 2, 3, 4], loss_type='laplace', anchor='edge'):
+                             epochs=100, episodes_per_graph=6, patience=20, seeds=[0, 1, 2, 3, 4], loss_type='laplace', anchor='edge'):
     """Trains and evaluates models using authentic library architecture,
     caching graphs on GPU to avoid PCIe bottleneck, with full 5-seed evaluation."""
     seed_metrics = []
     final_preds, final_trues, final_sigmas = [], [], []
+    all_val_preds, all_test_preds, val_trues_ref = [], [], None
 
     # Map model name to ModelConfig
     use_pref = bool(norm.get('has_prefix', False))
@@ -232,12 +234,46 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
         opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-5)
 
-        best_val, best_state = float('inf'), None
+        def _block_sigma(g, c_b, t_b, out_det, mc=0):
+            if out_det['logvar'] is None and mc <= 0:
+                return None
+            if mc > 0 and model.var_head is not None:
+                model.train()
+                passes = [model(g, c_b, t_b, g.y[c_b]) for _ in range(mc)]
+                model.eval()
+                var_epi = torch.stack([p['mu_z'] for p in passes]).var(0)
+                var_alea = torch.stack([2.0 * torch.exp(2.0 * p['logvar']) for p in passes]).mean(0)
+                return torch.sqrt((var_epi + var_alea).clamp(min=1e-12)) * model.log_rtt_std
+            return np.sqrt(2.0) * torch.exp(out_det['logvar']) * model.log_rtt_std
+
+        def predict_ordered(g, ctx, tgt, mc=0):
+            if cfg.temporal and g.t.max() > g.t.min():
+                order = torch.argsort(g.t[tgt])
+                t_order = tgt[order]
+                blocks = [(ctx[g.t[ctx] < g.t[ch].min()], ch) for ch in torch.tensor_split(t_order, 6) if ch.numel()]
+                y_out = torch.empty(tgt.numel(), device=device, dtype=g.y.dtype)
+                s_out = torch.empty(tgt.numel(), device=device, dtype=g.y.dtype)
+                pos = 0
+                has_sig = False
+                for c_b, t_b in blocks:
+                    out = model(g, c_b, t_b, g.y[c_b])
+                    n_b = t_b.numel()
+                    y_out[order[pos:pos + n_b]] = out['y_hat']
+                    sig_b = _block_sigma(g, c_b, t_b, out, mc=mc)
+                    if sig_b is not None:
+                        has_sig = True
+                        s_out[order[pos:pos + n_b]] = sig_b
+                    pos += n_b
+                return y_out, (s_out if has_sig else None)
+            out = model(g, ctx, tgt, g.y[ctx])
+            sig = _block_sigma(g, ctx, tgt, out, mc=mc)
+            return out['y_hat'], sig
+
+        best_val, best_state, stale = float('inf'), None, 0
 
         for epoch in range(1, epochs + 1):
             model.train()
-            # 3 episodes per graph per epoch (fast, quota-safe GPU execution)
-            for _ in range(3):
+            for _ in range(episodes_per_graph):
                 for gid in rng.permutation(train_ids):
                     g = graphs_cached[gid]
                     pool = np.flatnonzero(g.ok.cpu().numpy())
@@ -268,6 +304,8 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
                         b_loss = b_loss + 0.1 * (out['y_hat'] - g.y[t_b]).abs().mean() / scale_ms
                         if model.cfg.convex and 'y_convex' in out:
                             b_loss = b_loss + 0.02 * torch.abs(model.z_of(out['y_hat']) - model.z_of(out['y_convex'])).mean()
+                        if model.cfg.tomography and 'y_gnn' in out:
+                            b_loss = b_loss + 0.3 * torch.abs(model.z_of(out['y_gnn'].clamp(min=0)) - z).mean()
                         loss = loss + b_loss * (t_b.numel() / max(1, n_tot_t))
 
                     opt.zero_grad()
@@ -276,7 +314,7 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
                     opt.step()
             sched.step()
 
-            # Multi-mask smoothed validation
+            # Multi-mask smoothed validation (causal blocks when cfg.temporal is True)
             model.eval()
             with torch.no_grad():
                 val_maes = []
@@ -284,8 +322,8 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
                     g = graphs_cached[gid]
                     ctx = torch.nonzero(g.observed & g.ok).squeeze(-1)
                     tgt = torch.nonzero(~g.observed & g.ok).squeeze(-1)
-                    out = model(g, ctx, tgt, g.y[ctx])
-                    val_maes.append((out['y_hat'] - g.y[tgt]).abs().mean().item())
+                    y_hat_v, _ = predict_ordered(g, ctx, tgt)
+                    val_maes.append((y_hat_v - g.y[tgt]).abs().mean().item())
 
                     v_pool = np.flatnonzero(g.ok.cpu().numpy())
                     val_rng = np.random.default_rng(3000 + epoch)
@@ -294,39 +332,62 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
                         v_n_ctx = max(2, int(round(val_rng.uniform(0.25, 0.55) * len(v_pool))))
                         v_ctx = torch.tensor(np.sort(v_pool[:v_n_ctx]), device=device)
                         v_tgt = torch.tensor(np.sort(v_pool[v_n_ctx:]), device=device)
-                        v_out = model(g, v_ctx, v_tgt, g.y[v_ctx])
-                        val_maes.append((v_out['y_hat'] - g.y[v_tgt]).abs().mean().item())
+                        y_hat_m, _ = predict_ordered(g, v_ctx, v_tgt)
+                        val_maes.append((y_hat_m - g.y[v_tgt]).abs().mean().item())
 
                 mean_val = float(np.mean(val_maes)) if val_maes else float('inf')
                 if mean_val < best_val:
                     best_val = mean_val
                     best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+                    stale = 0
+                else:
+                    stale += 1
+                    if stale >= patience:
+                        break
 
-        # Evaluate best checkpoint on test set
+        # Evaluate best checkpoint: calibrate sigma on val (MC-dropout + conformal), then evaluate test
         model.load_state_dict({k: v.to(device) for k, v in best_state.items()})
         model.eval()
         with torch.no_grad():
+            sigma_scale = 1.0
+            v_trues, v_preds, v_sigmas = [], [], []
+            if val_ids:
+                mc_val = 20 if model.var_head is not None else 0
+                for gid in val_ids:
+                    g = graphs_cached[gid]
+                    ctx = torch.nonzero(g.observed & g.ok).squeeze(-1)
+                    tgt = torch.nonzero(~g.observed & g.ok).squeeze(-1)
+                    yh_v, sig_v = predict_ordered(g, ctx, tgt, mc=mc_val)
+                    v_trues.extend(g.y[tgt].cpu().numpy())
+                    v_preds.extend(yh_v.cpu().numpy())
+                    if sig_v is not None:
+                        v_sigmas.extend(sig_v.cpu().numpy())
+                if v_sigmas:
+                    v_mu = np.log1p(np.clip(np.array(v_preds), 0, None))
+                    sigma_scale = fit_sigma_scale(v_trues, v_mu, v_sigmas, dist='laplace', target_level=0.90)
+                if val_trues_ref is None:
+                    val_trues_ref = np.array(v_trues)
+                all_val_preds.append(np.array(v_preds))
+
             s_preds, s_trues, s_sigmas, s_disjoint_err, s_unfilt_err = [], [], [], [], []
             for gid in test_ids:
                 g = graphs_cached[gid]
                 ctx = torch.nonzero(g.observed & g.ok).squeeze(-1)
                 tgt = torch.nonzero(~g.observed & g.ok).squeeze(-1)
-                out = model(g, ctx, tgt, g.y[ctx])
-                s_preds.extend(out['y_hat'].cpu().numpy())
+                y_hat_t, sig_t = predict_ordered(g, ctx, tgt, mc=20)
+                s_preds.extend(y_hat_t.cpu().numpy())
                 s_trues.extend(g.y[tgt].cpu().numpy())
                 if g.path_prefix_ids is not None:
                     unseen_p = (g.path_prefix_ids[tgt, 0] == 0).cpu().numpy()
                     if unseen_p.any():
-                        s_disjoint_err.extend(np.abs(out['y_hat'].cpu().numpy()[unseen_p] - g.y[tgt].cpu().numpy()[unseen_p]))
+                        s_disjoint_err.extend(np.abs(y_hat_t.cpu().numpy()[unseen_p] - g.y[tgt].cpu().numpy()[unseen_p]))
                 tgt_all = torch.nonzero(~g.observed).squeeze(-1)
                 if tgt_all.numel() > tgt.numel():
-                    out_all = model(g, ctx, tgt_all, g.y[ctx])
-                    s_unfilt_err.extend((out_all['y_hat'] - g.y[tgt_all]).abs().cpu().numpy())
+                    y_hat_all, _ = predict_ordered(g, ctx, tgt_all)
+                    s_unfilt_err.extend((y_hat_all - g.y[tgt_all]).abs().cpu().numpy())
 
-                if out['logvar'] is not None:
-                    # True Laplace std: sigma = sqrt(2) * b = sqrt(2) * exp(lv) * log_rtt_std
-                    sigma = np.sqrt(2.0) * torch.exp(out['logvar']) * model.log_rtt_std
-                    s_sigmas.extend(sigma.cpu().numpy())
+                if sig_t is not None:
+                    s_sigmas.extend((sig_t * sigma_scale).cpu().numpy())
 
             y_t, y_p = np.array(s_trues), np.array(s_preds)
             abs_err = np.abs(y_t - y_p)
@@ -354,6 +415,7 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
             })
             if seed == seeds[0]:
                 final_preds, final_trues, final_sigmas = s_preds, s_trues, s_sigmas
+            all_test_preds.append(np.array(s_preds))
 
     df_m = pd.DataFrame(seed_metrics)
     return {
@@ -365,7 +427,10 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
         'MdAPE_mean': df_m['MdAPE'].mean(),
         'Cov90_mean': df_m['Cov90'].mean(),
         'ECE_mean': df_m['ECE'].mean(),
-        'trues': final_trues, 'preds': final_preds, 'sigmas': final_sigmas
+        'trues': final_trues, 'preds': final_preds, 'sigmas': final_sigmas,
+        'val_trues': val_trues_ref,
+        'val_preds': np.mean(all_val_preds, axis=0) if all_val_preds else None,
+        'test_preds_mean': np.mean(all_test_preds, axis=0) if all_test_preds else None,
     }
 
 # 7. Execute Authentic Benchmark Suite
@@ -419,11 +484,20 @@ def main():
             'Dataset': name, 'Model': 'Convex Tomography (Tuned Ridge)', 'Family': 'Analytical Tomography',
             'MAE': conv_res['MAE'], 'MAE_std': 0.0, 'R2': conv_res['R2']*100, 'Cov90': np.nan, 'ECE': np.nan
         })
+        if has_temporal:
+            conv_causal_res = evaluate_convex(graphs, causal=True, anchor=anchor_mode)
+            print(f"  [{'Convex Tomography (Causal)':32s}] MAE: {conv_causal_res['MAE']:.2f} ms | R2: {conv_causal_res['R2']*100:.1f}% | (alpha={conv_causal_res['best_alpha']})")
+            summary_rows.append({
+                'Dataset': name, 'Model': 'Convex Tomography (Causal)', 'Family': 'Analytical Tomography (Causal)',
+                'MAE': conv_causal_res['MAE'], 'MAE_std': 0.0, 'R2': conv_causal_res['R2']*100, 'Cov90': np.nan, 'ECE': np.nan
+            })
 
         # 3. Standard GNNs (GAT, GraphSAGE)
+        gnn_results = {}
         for gnn_type, display in [('GAT', 'GAT (Pure Spatial GNN)'), ('GraphSAGE', 'GraphSAGE (Pure Spatial GNN)')]:
             t0 = time.time()
-            res = train_and_eval_authentic(graphs_cached, norm, model_name=gnn_type, epochs=25, seeds=EVAL_SEEDS)
+            res = train_and_eval_authentic(graphs_cached, norm, model_name=gnn_type, epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS)
+            gnn_results[gnn_type] = res
             print(f"  [{display:32s}] MAE: {res['MAE_mean']:.2f} ± {res['MAE_std']:.2f} ms | R2: {res['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
             summary_rows.append({
                 'Dataset': name, 'Model': display, 'Family': 'Standard GNN',
@@ -432,7 +506,7 @@ def main():
 
         # 4. DeepNT (Neural Tomo, No Convex) - Pure spatial neural tomography ablation
         t0 = time.time()
-        res_noconv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Neural Tomo, No Convex)', epochs=25, seeds=EVAL_SEEDS, anchor=anchor_mode)
+        res_noconv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Neural Tomo, No Convex)', epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS, anchor=anchor_mode)
         print(f"  [{'DeepNT (Neural Tomo, No Convex)':32s}] MAE: {res_noconv['MAE_mean']:.2f} ± {res_noconv['MAE_std']:.2f} ms | R2: {res_noconv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
         summary_rows.append({
             'Dataset': name, 'Model': 'DeepNT (Neural Tomo, No Convex)', 'Family': 'Neural Tomography',
@@ -442,7 +516,7 @@ def main():
 
         # 5. DeepNT (Static + Convex Gate)
         t0 = time.time()
-        res_static_conv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Static + Convex Gate)', epochs=25, seeds=EVAL_SEEDS, anchor=anchor_mode)
+        res_static_conv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Static + Convex Gate)', epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS, anchor=anchor_mode)
         print(f"  [{'DeepNT (Static + Convex Gate)':32s}] MAE: {res_static_conv['MAE_mean']:.2f} ± {res_static_conv['MAE_std']:.2f} ms | R2: {res_static_conv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
         summary_rows.append({
             'Dataset': name, 'Model': 'DeepNT (Static + Convex Gate)', 'Family': 'Hybrid Tomography',
@@ -453,7 +527,7 @@ def main():
         # 6. DeepNT+ (Full Dynamic: Temporal + Convex) - Run if genuine temporal timestamps exist
         if has_temporal:
             t0 = time.time()
-            res_full = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dynamic, Ours)', epochs=25, seeds=EVAL_SEEDS, anchor=anchor_mode)
+            res_full = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dynamic, Ours)', epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS, anchor=anchor_mode)
             print(f"  [{'DeepNT+ (Full Dynamic, Ours)':32s}] MAE: {res_full['MAE_mean']:.2f} ± {res_full['MAE_std']:.2f} ms | R2: {res_full['R2_mean']*100:.1f}% | Cov90: {res_full['Cov90_mean']*100:.1f}% | ECE: {res_full['ECE_mean']:.3f} ({time.time()-t0:.1f}s) 🥇")
             summary_rows.append({
                 'Dataset': name, 'Model': 'DeepNT+ (Full Dynamic, Ours)', 'Family': 'Dynamic Hybrid Tomography',
@@ -463,6 +537,40 @@ def main():
             best_for_plots = res_full
         else:
             best_for_plots = res_static_conv
+
+        # 7. Validation-Optimized Weighted Ensemble (GraphSAGE + GAT + DeepNT+)
+        if all(m['val_preds'] is not None for m in [gnn_results['GraphSAGE'], gnn_results['GAT'], best_for_plots]):
+            from scipy.optimize import minimize
+            y_val_ens = best_for_plots['val_trues']
+            val_mat = np.column_stack([
+                gnn_results['GraphSAGE']['val_preds'],
+                gnn_results['GAT']['val_preds'],
+                best_for_plots['val_preds'],
+            ])
+            res_opt = minimize(
+                lambda w: float(np.mean(np.abs(y_val_ens - val_mat @ w))),
+                x0=np.array([1.0 / 3, 1.0 / 3, 1.0 / 3]),
+                bounds=[(0.0, 1.0)] * 3,
+                constraints={'type': 'eq', 'fun': lambda w: np.sum(w) - 1.0},
+            )
+            best_w = res_opt.x
+            test_mat = np.column_stack([
+                gnn_results['GraphSAGE']['test_preds_mean'],
+                gnn_results['GAT']['test_preds_mean'],
+                best_for_plots['test_preds_mean'],
+            ])
+            ens_pred = test_mat @ best_w
+            ens_true = np.array(best_for_plots['trues'])
+            ens_abs = np.abs(ens_true - ens_pred)
+            ens_mae = float(np.mean(ens_abs))
+            ens_rmse = float(np.sqrt(np.mean(ens_abs ** 2)))
+            ss_tot_e = np.sum((ens_true - np.mean(ens_true)) ** 2)
+            ens_r2 = float(1.0 - np.sum(ens_abs ** 2) / (ss_tot_e if ss_tot_e > 0 else 1.0))
+            print(f"  [{'Ensemble (SAGE+GAT+DeepNT+)':32s}] MAE: {ens_mae:.2f} ms | RMSE: {ens_rmse:.2f} ms | R2: {ens_r2*100:.1f}% | w={np.round(best_w, 3).tolist()}")
+            summary_rows.append({
+                'Dataset': name, 'Model': 'Ensemble (SAGE+GAT+DeepNT+)', 'Family': 'Ensemble',
+                'MAE': ens_mae, 'MAE_std': 0.0, 'R2': ens_r2 * 100, 'Cov90': np.nan, 'ECE': np.nan
+            })
 
         scatter_records[name] = (best_for_plots['trues'], best_for_plots['preds'], conv_res['MAE'])
         calibration_records[name] = (best_for_plots['trues'], best_for_plots['preds'], best_for_plots['sigmas'])

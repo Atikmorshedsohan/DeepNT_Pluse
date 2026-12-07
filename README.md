@@ -14,19 +14,22 @@ time. Hidden RTT is strictly used only for training loss and evaluation.
 
 - **Split-Weight Spatial GNN:** Uses separate self and undirected-neighbor transformation weights ($W_{\text{self}} h_v + W_{\text{nbr}} \cdot \text{mean}_{u \in \mathcal{N}(v)} h_u$) over undirected physical topology (`SplitWeightConv` in `deepnt_plus/layers.py`).
 - **Ordered Path Encoder & Prefix Fusion:** Encodes path router sequences with positional embeddings and Transformer self-attention, fused with topology-only `unseen_edges` and IPv6 `/32` prefix embeddings (`use_prefix=True` with train-only `min_freq=5` vocabulary and 15% `<UNK>` dropout).
-- **Additive Tomography Layer:** Enforces physical non-negativity $x_e \ge 0$ and path additivity ($y = A x + b$).
-- **Coverage-Aware 6-Input Residual Gate:** Anchors predictions on closed-form ridge tomography with learned neural residual corrections ($b_g = -2.0$, $g_{\text{res}} \in (0, 1)$) conditioned on `[cov_p, n_ctx, rel_err, hops, unseen_edges, unseen_nodes]`.
+- **Additive Tomography & Exact Non-Negative PGD:** Enforces physical non-negativity $x_e \ge 0$ and path additivity ($y = A x + b$), refined via Projected Gradient Descent (`nonnegative_ridge_pgd` in `deepnt_plus/model.py`) solving $\min_{x \ge 0} \frac{1}{2}\|Ax - y\|_2^2 + \frac{\alpha}{2}\|x - x_0\|_2^2$.
+- **Coverage-Aware 6-Input Residual Gate:** Anchors predictions on convex tomography with learned neural residual corrections ($b_g = -2.0$, $g_{\text{res}} \in (0, 1)$) conditioned on `[cov_p, n_ctx, rel_err, hops, unseen_edges, unseen_nodes]`.
+- **Post-Fusion Residual Learning (`ResidualPredictionHead`):** Learns signed log-space corrections on top of the fused base estimate (`expm1(log1p(y_base) + delta)`), guaranteeing non-negative RTT outputs while supporting both positive and negative adjustments.
 - **Dynamic Context Warm-Start:** Calibrates link delay priors from observed context path rates to reduce cross-continent access-link biases.
-- **Aligned Multi-Term Loss:** Combines log-space Laplace NLL, scale-normalized ms-space MAE alignment (`0.1 * |y_hat - y| / median_ctx`), context tomography loss (`0.5`), and residual regularization (`0.02`).
+- **Aligned Multi-Term Loss:** Combines log-space Laplace NLL, scale-normalized ms-space MAE alignment (`0.1 * |y_hat - y| / median_ctx`), context tomography loss (`0.5`), direct GNN branch auxiliary supervision (`gnn_aux_weight=0.3`), and residual regularization (`0.02`).
 - **Temporal Causal Branch (TGN + GRU + Transformer):** `temporal=False` by default in `ModelConfig`; explicitly enabled for `DeepNT+ (full)` / `Full Dynamic` when `has_real_timestamps=True`, using causal time-ordered blocks (`t_ctx < t_tgt_block`) in both training and evaluation.
-- **Uncertainty & Active Probing:** Heteroscedastic uncertainty head with Monte Carlo Dropout (`20` passes); supports active path acquisition (BALD, Edge Coverage).
+- **Calibrated Uncertainty & Active Probing:** Heteroscedastic uncertainty head with Monte Carlo Dropout (`20` passes) and validation-set conformal $\sigma$ scaling (`fit_sigma_scale` in `deepnt_plus/metrics.py`); supports active path acquisition (BALD, Edge Coverage).
+- **Validation-Optimized Weighted Ensemble:** Combines `GraphSAGE + GAT + DeepNT+` using `scipy.optimize.minimize` weights fitted strictly on the validation set (`kaggle_kernel_run/run_kaggle.py`).
 - **Packet-Loss Head (Optional Extension):** `has_loss=False` by default; inactive in current experiments because CAIDA Ark IPv4/IPv6 datasets contain no `packet_loss` labels.
 
 ## Active Datasets (10-Graph Balanced Splits: 6 Train / 2 Val / 2 Test)
 
 | Dataset | Graphs (`Train / Val / Test`) | Total Nodes (`Train`) | Edges | Paths (`Train / Ok`) | Monitors | Timestamps |
 |---|---|---:|---:|---:|---:|---|
-| **IPv4 (`data/ipv4`)** | 10 (`6 / 2 / 2`) | **19,000** (`11,400`) | 31,191 | 1,326 (`596 obs / 730 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
+| **IPv4 ITDK-Strict (`data/ipv4`)** | 10 (`6 / 2 / 2`) | **19,000** (`11,400`) | 31,191 | 1,326 (`596 obs / 730 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
+| **IPv4 51k Unique (`ipv4_50k_10graphs`)** | 10 (`6 / 2 / 2`) | **183,738** (`110,009`) | 211,165 | **51,072** unique (`22,988 obs / 28,084 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
 | **IPv6 (`data/ipv6`)** | 10 (`6 / 2 / 2`) | **41,256** (`27,251`; 26,798 uniq) | 57,223 | 90,000 (`54,000 train`; `87,993 ok`; **92.8% edge cov**) | 5 (`scq-es`, `prg-cz`, `cdg4-fr`, `san-us`, `iad-us`) | Real UTC (`has_real_timestamps=True`) |
 
 ## Kaggle Tesla T4 GPU Benchmark Results (Version 19, Zero-Leakage)
@@ -67,17 +70,19 @@ time. Hidden RTT is strictly used only for training loss and evaluation.
 ![Uncertainty Calibration Curve](results/kaggle_run_v19/authentic_uncertainty_calibration.png)
 ![Cov90 and ECE Comparison](results/kaggle_run_v19/v19_uncertainty_ece_cov90.png)
 
-### 4. Dataset RTT Distributions & IPv6 Warts Parser Verification
+### 4. Dataset RTT Distributions, Convergence & IPv6 Warts Parser Verification
 ![Clean RTT Distributions](results/kaggle_run_v19/v19_rtt_distributions_ipv4_ipv6.png)
+![100-Epoch Validation MAE Convergence](results/val_mae_convergence_100ep.png)
 ![IPv6 Warts Parser Audit](results/ipv6_rtt_histogram_comparison.png)
 
 ## Repository Structure
 
 | Path | Purpose |
 |---|---|
-| `deepnt_plus/` | Core PyTorch library (`model.py`, `layers.py`, `tgn.py`, `data.py`, `train.py`, `baselines.py`, `active.py`, `run.py`) |
-| `kaggle_kernel_run/run_kaggle.py` | Kaggle Tesla T4 GPU benchmark runner |
-| `scripts/` | Dataset builders (`generate_max_ipv4_graphs.py`, `split_ipv4_5_to_10_graphs.py`, `reconstruct_ipv6_proper.py`, `reconstruct_ipv6_20k_10g.py`, `geo_utils.py`) |
+| `deepnt_plus/` | Core PyTorch library (`model.py`, `layers.py`, `tgn.py`, `data.py`, `train.py`, `metrics.py`, `baselines.py`, `active.py`, `run.py`) |
+| `kaggle_kernel_run/run_kaggle.py` | Kaggle Tesla T4 GPU benchmark runner (causal eval, PGD, MC-dropout + conformal calibration, ensemble) |
+| `scripts/` | Dataset builders (`build_ipv4_50k_10graphs.py`, `generate_max_ipv4_graphs.py`, `split_ipv4_5_to_10_graphs.py`, `reconstruct_ipv6_proper.py`, `reconstruct_ipv6_20k_10g.py`, `geo_utils.py`) |
 | `tests/` | Unit & contract test suite (`13 / 13` passing: zero leakage, causality, closed-form ridge, calibration) |
 | `results/kaggle_run_v19/` | Latest Kaggle GPU benchmark CSV, logs, and publication-quality charts |
+| `EXPERIMENT_RESULTS_SUMMARY.md` | Ablation & optimization results summary (PGD, calibration, residual head, ensemble, and removed baselines) |
 | `PRESENTATION_SLIDES_GUIDE.md` | Slide-by-slide thesis presentation guide |
