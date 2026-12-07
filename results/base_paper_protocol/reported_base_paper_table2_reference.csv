@@ -1,0 +1,4 @@
+Sampling_Rate,Model,MAPE_ratio,MSE
+10%,DeepNT (Reported Base Paper Table 2),0.6907,84.4514
+20%,DeepNT (Reported Base Paper Table 2),0.6299,76.5168
+30%,DeepNT (Reported Base Paper Table 2),0.5842,71.0797

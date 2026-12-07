@@ -1,0 +1,17 @@
+{
+  "dataset": "C:\\Users\\KINGDOM\\Desktop\\Thesis\\colab\\kaggle_staging\\data\\ipv4",
+  "sampling_rates": [
+    0.1,
+    0.2,
+    0.3
+  ],
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "split_rule": "Per-graph random split: S = sampling_rate * |T|; train = |S|/2, val = |S|/2, test = T \\ S",
+  "leakage_control": "Target RTT of val/test never enters model input; test context = S (train + val)"
+}
