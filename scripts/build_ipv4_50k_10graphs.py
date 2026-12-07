@@ -1,9 +1,15 @@
 r"""
-Build a 10-Graph IPv4 Dataset with >50,000 Unique Paths (51,072 unique traceroutes)
+Build a Clean, Gap-Free, Loop-Free 10-Graph IPv4 Dataset (11,700 unique paths)
 from C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\real_rtt\caida_real_rtt_supervised.csv.
 
-Matches the exact schema and 8 structural node features + edge features + real UTC timestamps
-+ train-only normalization + CSR tomography matrices used by DeepNT+.
+Enforces strict physical & schema parity with Dataset_Build.ipynb and deepnt_plus/data.py:
+- Rejects unresponsive_hop_gap / hop_parse_mismatch (contiguous hop_numbers 1..K required)
+- Rejects destination_not_at_end and prepends source_ip so paths span monitor -> destination
+- Rejects loop_in_path (no repeated IPs)
+- QC thresholds: 0.05 <= rtt_ms <= 1000.0 ('ok'), else 'rtt_outlier_low' / 'rtt_outlier_high'
+- interface_count = 1 (IP-level node)
+- path_count_all = count over all paths in the graph (matching Dataset_Build & data.py)
+- geo_distance_km = NaN when coordinates are unavailable (never 0.0)
 """
 
 import json
@@ -19,7 +25,7 @@ import scipy.sparse as sp
 
 RAW_RTT_CSV = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\real_rtt\caida_real_rtt_supervised.csv")
 GEOLITE_MMDB = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DataSet\GeoLite2-City.mmdb")
-OUT_DIR = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\reconstructed_dataset\ipv4_50k_10graphs")
+OUT_DIR = Path(r"C:\Users\KINGDOM\Desktop\Thesis\DeepNT_Output\reconstructed_dataset\ipv4_11k_clean_10graphs")
 
 SEED = 2026
 OBSERVATION_RATE = 0.45
@@ -100,20 +106,43 @@ def main():
     df["rtt_ms"] = df["destination_rtt_ms"].astype(float) / unit_scale
     print(f"RTT unit detected: {raw_unit} (raw median={raw_med:.1f} -> {df['rtt_ms'].median():.2f} ms)")
 
-    # Build deduplicated simple hop sequences
+    # Build clean gap-free, loop-free, monitor-to-destination unique paths
     records = []
     seen_seqs = set()
     all_ips = set()
+    reject_counts = Counter()
     for row in df.itertuples(index=False):
-        hops = list(dict.fromkeys(str(row.path_ips).split()))
+        ips = str(row.path_ips).split()
+        nums = [int(x) for x in str(row.hop_numbers).split(",") if x.strip().isdigit()]
+        if len(ips) != len(nums) or len(ips) != int(row.hop_count_reported):
+            reject_counts["hop_parse_or_gap"] += 1
+            continue
+        if nums != list(range(1, len(nums) + 1)):
+            reject_counts["unresponsive_hop_gap"] += 1
+            continue
+        if not ips or ips[-1] != str(row.destination_ip):
+            reject_counts["destination_not_at_end"] += 1
+            continue
+        src_ip = str(row.source_ip)
+        hops = ([src_ip] + ips) if src_ip != ips[0] else ips
         if len(hops) < 2:
+            reject_counts["too_short"] += 1
+            continue
+        if len(set(hops)) != len(hops):
+            reject_counts["loop_in_path"] += 1
             continue
         seq_key = tuple(hops)
         if seq_key in seen_seqs:
+            reject_counts["duplicate_path"] += 1
             continue
         seen_seqs.add(seq_key)
         all_ips.update(hops)
-        qflag = "rtt_outlier_high" if row.rtt_ms > 2000.0 else "ok"
+        if row.rtt_ms < 0.05:
+            qflag = "rtt_outlier_low"
+        elif row.rtt_ms > 1000.0:
+            qflag = "rtt_outlier_high"
+        else:
+            qflag = "ok"
         records.append({
             "raw_measurement_id": str(row.measurement_id),
             "monitor_id": str(row.monitor_id),
@@ -125,8 +154,8 @@ def main():
         })
 
     n_paths = len(records)
-    print(f"Unique valid paths extracted: {n_paths:,} | Unique IPs: {len(all_ips):,}")
-    assert n_paths > 50000, f"Expected >50,000 unique paths, got {n_paths}"
+    print(f"Rejection funnel: {dict(reject_counts)}")
+    print(f"Clean gap-free/loop-free unique paths: {n_paths:,} | Unique IPs: {len(all_ips):,}")
 
     # GeoLite2 lookup (optional, falls back gracefully if geoip2 not installed)
     ip_coords = load_geo_lookup(all_ips)
@@ -240,7 +269,7 @@ def main():
             all_node_rows.append({
                 "graph_id": gid,
                 "node_id": nid,
-                "interface_count": deg,
+                "interface_count": 1,
                 "degree": deg,
                 "norm_degree": float(deg / max(1, N - 1)),
                 "clustering_coeff": float(clust_dict[nid]),
@@ -253,15 +282,13 @@ def main():
         for (a, b, eid) in edges_sorted:
             c1 = ip_coords.get(a)
             c2 = ip_coords.get(b)
-            dist_km = haversine_km(c1[0], c1[1], c2[0], c2[1]) if (c1 and c2) else 0.0
-            if pd.isna(dist_km):
-                dist_km = 0.0
+            dist_km = haversine_km(c1[0], c1[1], c2[0], c2[1]) if (c1 and c2) else float("nan")
             all_edge_rows.append({
                 "graph_id": gid,
                 "edge_id": eid,
                 "src": a,
                 "dst": b,
-                "path_count_all": int(edge_obs_counts[(a, b, eid)]),  # observed-only count (leakage-free)
+                "path_count_all": int(edge_all_counts[(a, b, eid)]),
                 "geo_distance_km": float(dist_km),
             })
             A_col_meta.append({"graph_id": gid, "edge_id": eid})
@@ -397,7 +424,7 @@ def main():
     (OUT_DIR / "normalization.json").write_text(json.dumps(norm, indent=2))
 
     cfg = {
-        "dataset": "IPv4 CAIDA Ark Traceroutes (10-Graph 51k Unique Paths)",
+        "dataset": "IPv4 CAIDA Ark Traceroutes (10-Graph Clean Gap-Free/Loop-Free)",
         "num_graphs": len(GRAPH_IDS),
         "graph_split": SPLIT_MAP,
         "total_nodes": int(stat_df["nodes"].sum()),
