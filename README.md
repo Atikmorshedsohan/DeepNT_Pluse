@@ -29,7 +29,7 @@ time. Hidden RTT is strictly used only for training loss and evaluation.
 | Dataset | Graphs (`Train / Val / Test`) | Total Nodes (`Train`) | Edges | Paths (`Train / Ok`) | Monitors | Timestamps |
 |---|---|---:|---:|---:|---:|---|
 | **IPv4 ITDK-Strict (`data/ipv4`)** | 10 (`6 / 2 / 2`) | **19,000** (`11,400`) | 31,191 | 1,326 (`596 obs / 730 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
-| **IPv4 Clean Gap-Free (`ipv4_11k_clean_10graphs`)** | 10 (`6 / 2 / 2`) | **50,789** (`30,409`) | 53,704 | **11,653** unique (`5,247 obs / 6,406 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
+| **IPv4 Clean Gap-Free (`ipv4_11k_clean_10graphs`)** | 10 (`6 / 2 / 2`) | **50,789** (`30,409`; ITDK `ifaces` + `nodes.geo`) | 53,704 (`89.8%` geo) | **11,653** unique (`5,247 obs / 6,406 hid`) | 3 (`dac-bd`, `abz2-uk`, `acc-gh`) | Real UTC (`has_real_timestamps=True`) |
 | **IPv6 (`data/ipv6`)** | 10 (`6 / 2 / 2`) | **41,256** (`27,251`; 26,798 uniq) | 57,223 | 90,000 (`54,000 train`; `87,993 ok`; **92.8% edge cov**) | 5 (`scq-es`, `prg-cz`, `cdg4-fr`, `san-us`, `iad-us`) | Real UTC (`has_real_timestamps=True`) |
 
 ## Kaggle Tesla T4 GPU Benchmark Results (Version 19, Zero-Leakage)
@@ -70,7 +70,19 @@ time. Hidden RTT is strictly used only for training loss and evaluation.
 ![Uncertainty Calibration Curve](results/kaggle_run_v19/authentic_uncertainty_calibration.png)
 ![Cov90 and ECE Comparison](results/kaggle_run_v19/v19_uncertainty_ece_cov90.png)
 
-### 4. Dataset RTT Distributions, Convergence & IPv6 Warts Parser Verification
+### 4. Base-Paper-Style Evaluation (10%, 20%, 30% Sampling | 5 Seeds)
+
+*(Independent evaluation following DeepNT Base Paper Appendix A.2: $\frac{|S|}{|T|} \in \{10\%, 20\%, 30\%\}$, Train = $|S|/2$, Val = $|S|/2$, Test = $T \setminus S$ on `data/ipv4`; full details in [BASE_PAPER_EVALUATION_REPORT.md](results/base_paper_protocol/BASE_PAPER_EVALUATION_REPORT.md))*
+
+| Sampling Rate | Best Neural Model | MAPE (Ratio ↓) | MAPE (% ↓) | MSE (ms² ↓) | MAE (ms ↓) | R² (%) |
+|---|---|---:|---:|---:|---:|---:|
+| **10%** | DeepNT (Neural Tomo, No Convex) | **0.4418** | **44.18%** | **4961.5** | **52.41 ± 2.15** | **38.7%** |
+| **20%** | DeepNT (Static + Convex Gate) | 0.3877 | 38.77% | **4493.6** | **48.10 ± 0.91** | **44.9%** |
+| **30%** | DeepNT (Static + Convex Gate) | 0.3537 | 35.37% | **4170.0** | **45.44 ± 0.84** | **48.6%** |
+
+![Base-Paper-Style MAPE and MSE Comparison](results/base_paper_protocol/base_paper_protocol_comparison.png)
+
+### 5. Dataset RTT Distributions, Convergence & IPv6 Warts Parser Verification
 ![Clean RTT Distributions](results/kaggle_run_v19/v19_rtt_distributions_ipv4_ipv6.png)
 ![100-Epoch Validation MAE Convergence](results/val_mae_convergence_100ep.png)
 ![IPv6 Warts Parser Audit](results/ipv6_rtt_histogram_comparison.png)
@@ -81,8 +93,9 @@ time. Hidden RTT is strictly used only for training loss and evaluation.
 |---|---|
 | `deepnt_plus/` | Core PyTorch library (`model.py`, `layers.py`, `tgn.py`, `data.py`, `train.py`, `metrics.py`, `baselines.py`, `active.py`, `run.py`) |
 | `kaggle_kernel_run/run_kaggle.py` | Kaggle Tesla T4 GPU benchmark runner (causal eval, PGD, MC-dropout + conformal calibration, ensemble) |
-| `scripts/` | Dataset builders (`build_ipv4_50k_10graphs.py`, `generate_max_ipv4_graphs.py`, `split_ipv4_5_to_10_graphs.py`, `reconstruct_ipv6_proper.py`, `reconstruct_ipv6_20k_10g.py`, `geo_utils.py`) |
+| `scripts/` | Dataset builders (`build_ipv4_50k_10graphs.py`, `generate_max_ipv4_graphs.py`, `split_ipv4_5_to_10_graphs.py`, `reconstruct_ipv6_proper.py`, `reconstruct_ipv6_20k_10g.py`, `geo_utils.py`) & `eval_base_paper_protocol.py` |
 | `tests/` | Unit & contract test suite (`13 / 13` passing: zero leakage, causality, closed-form ridge, calibration) |
 | `results/kaggle_run_v19/` | Latest Kaggle GPU benchmark CSV, logs, and publication-quality charts |
+| `results/base_paper_protocol/` | Standalone Base-Paper-style 10%/20%/30% evaluation results, comparison charts, and report |
 | `EXPERIMENT_RESULTS_SUMMARY.md` | Ablation & optimization results summary (PGD, calibration, residual head, ensemble, and removed baselines) |
 | `PRESENTATION_SLIDES_GUIDE.md` | Slide-by-slide thesis presentation guide |
