@@ -222,10 +222,11 @@ def train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dyna
     # Map model name to ModelConfig
     use_pref = bool(norm.get('has_prefix', False))
     use_pgeo = bool(norm.get('has_path_geo', False))
+    pgd_steps = 40 if use_pref else 100
     if model_name == 'DeepNT+ (Full Dynamic, Ours)':
-        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=True, anchor=anchor, temporal=True, use_prefix=use_pref, use_geo=use_pgeo, uncertainty=True)
+        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=True, pgd_iters=pgd_steps, anchor=anchor, temporal=True, use_prefix=use_pref, use_geo=use_pgeo, uncertainty=True)
     elif model_name == 'DeepNT (Static + Convex Gate)':
-        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=True, anchor=anchor, temporal=False, use_prefix=use_pref, use_geo=use_pgeo, uncertainty=True)
+        cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=True, pgd_iters=pgd_steps, anchor=anchor, temporal=False, use_prefix=use_pref, use_geo=use_pgeo, uncertainty=True)
     elif model_name == 'DeepNT (Neural Tomo, No Convex)':
         cfg = ModelConfig(d=64, gnn_kind='split', tomography=True, convex=False, anchor=anchor, temporal=False, use_prefix=use_pref, use_geo=use_pgeo, uncertainty=True)
     elif model_name == 'GAT':
@@ -515,10 +516,14 @@ def main():
             })
 
         # 3. Standard GNNs (GAT, GraphSAGE)
+        is_large = ('IPv6' in name)
+        ep_max = 60 if is_large else 100
+        ep_per_g = 4 if is_large else 6
+        pat = 15 if is_large else 20
         gnn_results = {}
         for gnn_type, display in [('GAT', 'GAT (Pure Spatial GNN)'), ('GraphSAGE', 'GraphSAGE (Pure Spatial GNN)')]:
             t0 = time.time()
-            res = train_and_eval_authentic(graphs_cached, norm, model_name=gnn_type, epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS)
+            res = train_and_eval_authentic(graphs_cached, norm, model_name=gnn_type, epochs=ep_max, episodes_per_graph=ep_per_g, patience=pat, seeds=EVAL_SEEDS)
             gnn_results[gnn_type] = res
             print(f"  [{display:32s}] MAE: {res['MAE_mean']:.2f} ± {res['MAE_std']:.2f} ms | RMSE: {res['RMSE_mean']:.2f} ms | MSE: {res['MSE_mean']:.1f} ms² | MAPE: {res['MAPE_mean']:.1f}% | R2: {res['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
             summary_rows.append({
@@ -529,7 +534,7 @@ def main():
 
         # 4. DeepNT (Neural Tomo, No Convex) - Pure spatial neural tomography ablation
         t0 = time.time()
-        res_noconv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Neural Tomo, No Convex)', epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS, anchor=anchor_mode)
+        res_noconv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Neural Tomo, No Convex)', epochs=ep_max, episodes_per_graph=ep_per_g, patience=pat, seeds=EVAL_SEEDS, anchor=anchor_mode)
         print(f"  [{'DeepNT (Neural Tomo, No Convex)':32s}] MAE: {res_noconv['MAE_mean']:.2f} ± {res_noconv['MAE_std']:.2f} ms | RMSE: {res_noconv['RMSE_mean']:.2f} ms | MSE: {res_noconv['MSE_mean']:.1f} ms² | MAPE: {res_noconv['MAPE_mean']:.1f}% | R2: {res_noconv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
         summary_rows.append({
             'Dataset': name, 'Model': 'DeepNT (Neural Tomo, No Convex)', 'Family': 'Neural Tomography',
@@ -540,7 +545,7 @@ def main():
 
         # 5. DeepNT (Static + Convex Gate)
         t0 = time.time()
-        res_static_conv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Static + Convex Gate)', epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS, anchor=anchor_mode)
+        res_static_conv = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT (Static + Convex Gate)', epochs=ep_max, episodes_per_graph=ep_per_g, patience=pat, seeds=EVAL_SEEDS, anchor=anchor_mode)
         print(f"  [{'DeepNT (Static + Convex Gate)':32s}] MAE: {res_static_conv['MAE_mean']:.2f} ± {res_static_conv['MAE_std']:.2f} ms | RMSE: {res_static_conv['RMSE_mean']:.2f} ms | MSE: {res_static_conv['MSE_mean']:.1f} ms² | MAPE: {res_static_conv['MAPE_mean']:.1f}% | R2: {res_static_conv['R2_mean']*100:.1f}% ({time.time()-t0:.1f}s)")
         summary_rows.append({
             'Dataset': name, 'Model': 'DeepNT (Static + Convex Gate)', 'Family': 'Hybrid Tomography',
@@ -552,7 +557,7 @@ def main():
         # 6. DeepNT+ (Full Dynamic: Temporal + Convex) - Run if genuine temporal timestamps exist
         if has_temporal:
             t0 = time.time()
-            res_full = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dynamic, Ours)', epochs=100, episodes_per_graph=6, patience=20, seeds=EVAL_SEEDS, anchor=anchor_mode)
+            res_full = train_and_eval_authentic(graphs_cached, norm, model_name='DeepNT+ (Full Dynamic, Ours)', epochs=ep_max, episodes_per_graph=ep_per_g, patience=pat, seeds=EVAL_SEEDS, anchor=anchor_mode)
             print(f"  [{'DeepNT+ (Full Dynamic, Ours)':32s}] MAE: {res_full['MAE_mean']:.2f} ± {res_full['MAE_std']:.2f} ms | RMSE: {res_full['RMSE_mean']:.2f} ms | MSE: {res_full['MSE_mean']:.1f} ms² | MAPE: {res_full['MAPE_mean']:.1f}% | R2: {res_full['R2_mean']*100:.1f}% | Cov90: {res_full['Cov90_mean']*100:.1f}% | ECE: {res_full['ECE_mean']:.3f} ({time.time()-t0:.1f}s) 🥇")
             summary_rows.append({
                 'Dataset': name, 'Model': 'DeepNT+ (Full Dynamic, Ours)', 'Family': 'Dynamic Hybrid Tomography',
